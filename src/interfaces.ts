@@ -21,6 +21,13 @@ export interface IAIService {
      * Send chat request to AI API
      */
     chat(prompt: string, content: string): Promise<AIResponse>;
+
+    /**
+     * Stream chat request; onChunk receives incremental text deltas
+     */
+    chatStream(
+        prompt: string, content: string, onChunk: (delta: string) => void, signal?: AbortSignal
+    ): Promise<AIResponse>;
 }
 
 /**
@@ -126,6 +133,11 @@ export interface ICustomPromptsService {
      * Delete a prompt
      */
     delete(id: string): boolean;
+
+    /**
+     * Reorder prompts within one category by id order
+     */
+    reorderCategory(categoryId: string, orderedIds: string[]): void;
 }
 
 /**

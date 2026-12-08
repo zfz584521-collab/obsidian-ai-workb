@@ -85,7 +85,7 @@ export class WeChatImageWorkflow {
 
     constructor(
         private app: WorkflowApp,
-        private textClient: JsonTextClient,
+        private textClient: JsonTextClient & { snapshot?(): JsonTextClient },
         private fileService: WorkflowFileService,
         private status: WorkflowStatus,
         private preview: WorkflowPreview,
@@ -103,6 +103,8 @@ export class WeChatImageWorkflow {
             return { success: false, error: '公众号配图任务正在运行' };
         }
         this.running = true;
+        const settings = this.settings;
+        const textClient = this.textClient.snapshot?.() ?? this.textClient;
 
         try {
             const target = file || this.app.workspace.getActiveFile();
@@ -112,28 +114,28 @@ export class WeChatImageWorkflow {
 
             const source = await this.app.vault.read(target);
             if (!source.trim()) throw new Error('文章内容为空');
-            validateSettings(this.settings);
+            validateSettings(settings);
             this.status.setProcessing('正在分析公众号配图');
 
             const extractor = new ImageTaskExtractor(
-                this.textClient,
-                this.settings.maxImages
+                textClient,
+                settings.maxImages
             );
             const tasks = await extractor.extract(source);
-            if (this.settings.previewTasks && !await this.preview.confirm(tasks)) {
+            if (settings.previewTasks && !await this.preview.confirm(tasks)) {
                 this.status.setCompleted();
                 return { success: false, cancelled: true };
             }
 
             const output = await this.fileService.resolveIllustratedOutput(target);
             const coordinator = new ImageGenerationCoordinator(
-                this.providerFactory(this.settings),
-                this.settings.concurrency,
-                this.settings.retryCount
+                this.providerFactory(settings),
+                settings.concurrency,
+                settings.retryCount
             );
             const generated = await coordinator.generateAll(
                 tasks,
-                this.settings.size,
+                settings.size,
                 (completed, total) =>
                     this.status.setProgress('正在生成', completed, total)
             );
@@ -150,7 +152,7 @@ export class WeChatImageWorkflow {
             });
             const saved = await writer.saveImages(output, generated);
             const content = renderIllustratedArticle(source, saved, {
-                keepOriginalPrompts: this.settings.keepOriginalPrompts
+                keepOriginalPrompts: settings.keepOriginalPrompts
             });
             const newFile = await writer.createArticle(output, content);
             await this.app.workspace.getLeaf().openFile(newFile);

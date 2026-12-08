@@ -17,7 +17,7 @@ interface UploadedMedia {
     mediaRef?: string;
     remoteUrl?: string;
     name: string;
-    kind: 'image' | 'video';
+    kind: 'image' | 'video' | 'audio';
 }
 
 export async function buildSignedHeaders(

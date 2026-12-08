@@ -14,10 +14,17 @@ import {
     Modal,
     Setting,
     setIcon,
-    requestUrl
+    requestUrl,
+    MarkdownRenderer
 } from 'obsidian';
-import { WorkbenchSettings, DEFAULT_SETTINGS, ActionType, HistoryEntry, CustomPrompt } from './src/types';
+import { WorkbenchSettings, DEFAULT_SETTINGS, ActionType, HistoryEntry, CustomPrompt, BUILTIN_PROMPTS, BuiltinActionOverride, migrateChatSettings, createChatSession, ChatSession } from './src/types';
 import { AIService } from './src/services/ai';
+import {
+    migrateModelSettings,
+    syncActiveProfileToLegacy,
+    activeModel,
+    type ModelProfile
+} from './src/services/model-profiles';
 import { BackupService } from './src/services/backup';
 import { BackupManager } from './src/services/backup-manager';
 import { FileService } from './src/services/file';
@@ -33,17 +40,23 @@ import { StatisticsService } from './src/services/statistics';
 import { HelpService } from './src/services/help';
 import { getCategorizedPresets, PRESET_CATEGORIES, PresetCategory } from './src/services/presets';
 import { ActionHandler } from './src/actions';
-import { WorkbenchSettingTab } from './src/settings';
+import { WorkbenchSettingTab, CustomPromptModal } from './src/settings';
 import { MAX_HISTORY_ENTRIES } from './src/constants';
 import { WeChatImageWorkflow } from './src/wechat-images/workflow';
 import { ImageTaskPreviewService } from './src/wechat-images/task-preview';
-import { OpenAICompatibleImageProvider } from './src/wechat-images/image-provider';
+import { createImageProvider, createVideoProvider } from './src/services/media-models';
 import { createObsidianImageFetch } from './src/wechat-images/obsidian-http';
 import {
     AIShortVideoPromptBuilder,
-    VideoGenerationWorkflow
+    VideoGenerationWorkflow,
+    type VideoBatchResult,
+    type ClipCharacterBinding
 } from './src/video-generation/workflow';
-import { OpenAICompatibleVideoProvider } from './src/video-generation/video-provider';
+import type { VideoClip } from './src/video-generation/clips';
+import type { VideoAssetRef } from './src/video-generation/merger';
+import { AvatarWorkflow, type AvatarCandidate } from './src/digital-human/workflow';
+import { createAvatarProvider } from './src/digital-human/avatar-provider';
+import type { AvatarSource, VoiceSource } from './src/digital-human/types';
 import { mergePublishingSettings } from './src/publishing/defaults';
 import {
     PUBLISHING_PLATFORMS,
@@ -66,6 +79,7 @@ import {
     parseXiaohongshuFormattedDraft
 } from './src/xiaohongshu/formatting';
 import { i18n, t } from './src/i18n';
+import { renderTabs, ui } from './src/ui/tabs';
 
 const VIEW_TYPE = 'ai-workbench-view';
 
@@ -77,6 +91,7 @@ type ShortVideoWorkflowFile = {
 
 export default class AIWorkbenchPlugin extends Plugin {
     settings: WorkbenchSettings;
+    private settingsTab: WorkbenchSettingTab;
     private aiService: AIService;
     private backupService: BackupService;
     private backupManager: BackupManager;
@@ -93,10 +108,12 @@ export default class AIWorkbenchPlugin extends Plugin {
     private actionHandler: ActionHandler;
     private weChatImageWorkflow: WeChatImageWorkflow;
     private videoGenerationWorkflow: VideoGenerationWorkflow;
+    private avatarWorkflow: AvatarWorkflow;
     private contentExtractor: ObsidianContentExtractor;
     private publishingService: PublishingService;
     private publishingHistory: PublishingHistoryEntry[] = [];
     private history: HistoryEntry[] = [];
+    private pendingSave: Promise<void> = Promise.resolve();
     private isProcessing: boolean = false; // Lock to prevent concurrent operations
 
     async onload() {
@@ -107,7 +124,8 @@ export default class AIWorkbenchPlugin extends Plugin {
         i18n.setLanguage(this.settings.i18n.language, obsidianLocale);
 
         // Initialize services
-        this.aiService = new AIService(this.settings.api);
+        const obsidianFetch = createObsidianImageFetch(requestUrl);
+        this.aiService = new AIService(this.settings.api, obsidianFetch);
         this.backupService = new BackupService(this.app, this.settings.backup);
         this.backupManager = new BackupManager(this.app, this.settings.backup);
         this.fileService = new FileService(this.app, this.settings.output);
@@ -120,7 +138,6 @@ export default class AIWorkbenchPlugin extends Plugin {
         this.statisticsService = new StatisticsService(this.app, this);
         this.helpService = new HelpService(this.app);
         this.contentExtractor = new ObsidianContentExtractor(this.app);
-        const obsidianFetch = createObsidianImageFetch(requestUrl);
         this.publishingService = new PublishingService(
             this.settings.publishing,
             new PublishingAdapterFactory(
@@ -129,10 +146,7 @@ export default class AIWorkbenchPlugin extends Plugin {
             ),
             async entries => {
                 this.publishingHistory = entries;
-                await this.saveData({
-                    ...this.settings,
-                    publishingHistory: this.publishingHistory
-                });
+                await this.persistSettings();
             },
             ms => new Promise(resolve => setTimeout(resolve, ms)),
             this.publishingHistory
@@ -151,17 +165,23 @@ export default class AIWorkbenchPlugin extends Plugin {
             this.statusBarService,
             new ImageTaskPreviewService(this.app),
             this.settings.images,
-            value => new OpenAICompatibleImageProvider(value, obsidianFetch)
+            value => createImageProvider(value, obsidianFetch)
         );
         this.videoGenerationWorkflow = new VideoGenerationWorkflow(
             this.app,
             this.statusBarService,
             new AIShortVideoPromptBuilder(this.aiService),
             this.settings.videos,
-            value => new OpenAICompatibleVideoProvider(value, obsidianFetch),
+            value => createVideoProvider(value, obsidianFetch),
             MarkdownView,
             this.settings.images,
-            value => new OpenAICompatibleImageProvider(value, obsidianFetch)
+            value => createImageProvider(value, obsidianFetch)
+        );
+        this.avatarWorkflow = new AvatarWorkflow(
+            this.app,
+            this.statusBarService,
+            this.settings.avatars,
+            value => createAvatarProvider(value, obsidianFetch)
         );
 
         // Context menu
@@ -222,8 +242,18 @@ export default class AIWorkbenchPlugin extends Plugin {
         });
         this.addCommand({
             id: 'generate-short-video',
-            name: '生成短视频',
+            name: '生成短视频片段',
             callback: () => this.executeShortVideoGeneration()
+        });
+        this.addCommand({
+            id: 'merge-short-video',
+            name: '一键合成短视频',
+            callback: () => this.executeShortVideoMerge()
+        });
+        this.addCommand({
+            id: 'generate-digital-human',
+            name: '生成数字人口播',
+            callback: () => this.executeDigitalHuman()
         });
 
         // Add backup management command
@@ -263,7 +293,8 @@ export default class AIWorkbenchPlugin extends Plugin {
         this.statusBarService.init(this.settings.ui.showStatusBar);
 
         // Add settings tab
-        this.addSettingTab(new WorkbenchSettingTab(this.app, this));
+        this.settingsTab = new WorkbenchSettingTab(this.app, this, obsidianFetch);
+        this.addSettingTab(this.settingsTab);
 
         // Load statistics
         await this.statisticsService.load();
@@ -310,6 +341,9 @@ export default class AIWorkbenchPlugin extends Plugin {
             api: { ...DEFAULT_SETTINGS.api, ...saved?.api },
             images: { ...DEFAULT_SETTINGS.images, ...saved?.images },
             videos: { ...DEFAULT_SETTINGS.videos, ...saved?.videos },
+            avatars: { ...DEFAULT_SETTINGS.avatars, ...saved?.avatars },
+            profiles: Array.isArray(saved?.profiles) ? saved.profiles as ModelProfile[] : [],
+            activeProfile: { ...DEFAULT_SETTINGS.activeProfile, ...(saved?.activeProfile || {}) },
             output: { ...DEFAULT_SETTINGS.output, ...saved?.output },
             backup: { ...DEFAULT_SETTINGS.backup, ...saved?.backup },
             claudian: { ...DEFAULT_SETTINGS.claudian, ...saved?.claudian },
@@ -324,20 +358,28 @@ export default class AIWorkbenchPlugin extends Plugin {
                 rules: saved?.xiaohongshuFormatting?.rules?.trim()
                     || DEFAULT_XIAOHONGSHU_FORMATTING_RULES
             },
-            i18n: { ...DEFAULT_SETTINGS.i18n, ...saved?.i18n }
+            i18n: { ...DEFAULT_SETTINGS.i18n, ...saved?.i18n },
+            chat: migrateChatSettings(saved?.chat),
+            hiddenCategories: Array.isArray(saved?.hiddenCategories) ? saved.hiddenCategories : [],
+            categoryOrder: Array.isArray(saved?.categoryOrder) ? saved.categoryOrder : [],
+            builtInOrder: Array.isArray(saved?.builtInOrder) ? saved.builtInOrder : [],
+            hiddenBuiltinActions: Array.isArray(saved?.hiddenBuiltinActions) ? saved.hiddenBuiltinActions : [],
+            builtinActionOverrides: saved?.builtinActionOverrides && typeof saved.builtinActionOverrides === 'object'
+                ? saved.builtinActionOverrides : {}
         };
         this.settings.customPrompts.deletedDefaultPromptIds = saved?.customPrompts?.deletedDefaultPromptIds || [];
         this.settings.customPrompts.prompts = withDefaultSidebarPrompts(
             this.settings.customPrompts.prompts,
             this.settings.customPrompts.deletedDefaultPromptIds
         );
+
+        migrateModelSettings(this.settings, Array.isArray(saved?.profiles));
+        syncActiveProfileToLegacy(this.settings);
     }
 
     async saveSettings() {
-        await this.saveData({
-            ...this.settings,
-            publishingHistory: this.publishingHistory
-        });
+        syncActiveProfileToLegacy(this.settings);
+        await this.persistSettings();
         this.aiService.updateSettings(this.settings.api);
         this.backupService.updateSettings(this.settings.backup);
         this.fileService.updateSettings(this.settings.output);
@@ -348,8 +390,16 @@ export default class AIWorkbenchPlugin extends Plugin {
         this.weChatImageWorkflow.updateSettings(this.settings.images);
         this.videoGenerationWorkflow?.updateSettings(this.settings.videos);
         this.videoGenerationWorkflow?.updateImageSettings(this.settings.images);
+        this.avatarWorkflow?.updateSettings(this.settings.avatars);
         this.publishingService?.updateSettings(this.settings.publishing);
         this.refreshWorkbenchViews();
+    }
+
+    private persistSettings(): Promise<void> {
+        const data = JSON.parse(JSON.stringify({ ...this.settings, publishingHistory: this.publishingHistory }));
+        const save = this.pendingSave.then(() => this.saveData(data));
+        this.pendingSave = save.catch(() => {});
+        return save;
     }
 
     private refreshWorkbenchViews(): void {
@@ -405,6 +455,23 @@ export default class AIWorkbenchPlugin extends Plugin {
 
     getPublishingService(): PublishingService {
         return this.publishingService;
+    }
+
+    /**
+     * 供侧栏 AI 对话面板调用：走当前文本模型（兼容端点）对话。
+     */
+    async chatWithModel(prompt: string, context: string) {
+        return this.aiService.chat(prompt, context);
+    }
+
+    /** 供侧栏 AI 对话面板调用：流式走当前文本模型对话。 */
+    async chatStream(prompt: string, context: string, onChunk: (delta: string) => void, signal?: AbortSignal) {
+        return this.aiService.chatStream(prompt, context, onChunk, signal);
+    }
+
+    /** 仅持久化聊天面板状态（后端选择 / 偏好 / 历史），不触发侧栏重建 */
+    async persistChatSettings() {
+        await this.persistSettings();
     }
 
     async openPublishingModal(
@@ -557,6 +624,11 @@ export default class AIWorkbenchPlugin extends Plugin {
     }
 
     openPublishingSettings(): void {
+        this.openWorkbenchSettings('publishing');
+    }
+
+    openWorkbenchSettings(section: 'models' | 'publishing'): void {
+        this.settingsTab.selectSection(section);
         const setting = (this.app as any).setting;
         setting?.open();
         setting?.openTabById(this.manifest.id);
@@ -611,6 +683,10 @@ export default class AIWorkbenchPlugin extends Plugin {
                 this.executeShortVideoImageGeneration();
             } else if (actionId === 'generate-short-video') {
                 this.executeShortVideoGeneration();
+            } else if (actionId === 'merge-short-video') {
+                this.executeShortVideoMerge();
+            } else if (actionId === 'generate-digital-human') {
+                this.executeDigitalHuman();
             } else if (actionId === 'custom' && customPromptId) {
                 this.executeCustomPrompt(customPromptId);
             } else {
@@ -900,20 +976,28 @@ export default class AIWorkbenchPlugin extends Plugin {
             return;
         }
 
+        new VoiceoverModeModal(this.app, voiceover => this.prepareShortVideoPrompt(voiceover)).open();
+    }
+
+    private async prepareShortVideoPrompt(voiceover: boolean): Promise<void> {
+        if (this.isProcessing) {
+            new Notice('正在处理中，请稍候...');
+            return;
+        }
+
         this.isProcessing = true;
         try {
-            const result = await this.videoGenerationWorkflow.run();
-            await this.handleGeneratedShortVideo(result);
-            return;
-            const prepared = await this.videoGenerationWorkflow.preparePrompt();
-            if (!prepared.success || !prepared.prompt || !prepared.file) {
+            const prepared = await this.videoGenerationWorkflow.preparePrompt(undefined, voiceover);
+            const { prompt, file } = prepared;
+            if (!prepared.success || !prompt || !file) {
                 new Notice(`短视频提示词生成失败：${prepared.error || '未知错误'}`);
                 return;
             }
             new ShortVideoPromptModal(
                 this.app,
-                prepared.prompt,
-                prompt => this.writeShortVideoPrompt(prompt, prepared.file)
+                prompt,
+                voiceover,
+                editedPrompt => this.writeShortVideoPrompt(editedPrompt, file, voiceover)
             ).open();
         } finally {
             this.isProcessing = false;
@@ -928,18 +1012,35 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         this.isProcessing = true;
         try {
-            const result = await this.videoGenerationWorkflow.generateImage(file);
-            if (result.success) {
-                new Notice(`短视频图片生成完成：${result.outputPath || ''}`);
-            } else {
-                new Notice(`短视频图片生成失败：${result.error || '未知错误'}`);
+            const resolved = await this.videoGenerationWorkflow.resolveClips(file);
+            if (!resolved.success || !resolved.clips || !resolved.file) {
+                new Notice(`短视频参考图生成失败：${resolved.error || '未知错误'}`);
+                return;
             }
+            new ClipSelectionModal(
+                this.app,
+                resolved.clips,
+                {
+                    title: ui('选择要生成的参考图片段', 'Select clips for reference images'),
+                    confirmText: ui('生成参考图', 'Generate images')
+                },
+                async indices => {
+                    this.isProcessing = true;
+                    try {
+                        const selected = resolved.clips!.filter(clip => indices.includes(clip.index));
+                        const result = await this.videoGenerationWorkflow.generateImagesForClips(resolved.file!, selected);
+                        this.notifyShortVideoBatch(result, ui('短视频参考图', 'Reference images'));
+                    } finally {
+                        this.isProcessing = false;
+                    }
+                }
+            ).open();
         } finally {
             this.isProcessing = false;
         }
     }
 
-    private async writeShortVideoPrompt(prompt: string, file?: ShortVideoWorkflowFile): Promise<void> {
+    private async writeShortVideoPrompt(prompt: string, file?: ShortVideoWorkflowFile, voiceover = false): Promise<void> {
         if (this.isProcessing) {
             new Notice('正在处理中，请稍候...');
             return;
@@ -947,9 +1048,9 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         this.isProcessing = true;
         try {
-            const result = await this.videoGenerationWorkflow.writePrompt(prompt, file);
+            const result = await this.videoGenerationWorkflow.writePrompt(prompt, file, voiceover);
             if (result.success) {
-                new Notice('短视频提示词已写入当前笔记');
+                new Notice(voiceover ? '口播视频提示词已写入当前笔记' : '短视频提示词已写入当前笔记');
             } else {
                 new Notice(`短视频提示词写入失败：${result.error || '未知错误'}`);
             }
@@ -982,25 +1083,46 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         this.isProcessing = true;
         try {
-            const directResult = await this.videoGenerationWorkflow.run();
-            await this.handleGeneratedShortVideo(directResult);
-            return;
-            const prepared = await this.videoGenerationWorkflow.preparePrompt();
-            if (!prepared.success || !prepared.prompt || !prepared.file) {
-                new Notice(`短视频提示词生成失败：${prepared.error || '未知错误'}`);
+            const resolved = await this.videoGenerationWorkflow.resolveClips();
+            if (!resolved.success || !resolved.clips || !resolved.file) {
+                new Notice(`短视频生成失败：${resolved.error || '未知错误'}`);
                 return;
             }
-            new ShortVideoPromptModal(
+            new ClipCharacterModal(
                 this.app,
-                prepared.prompt,
-                prompt => this.generateShortVideoFromPrompt(prompt, prepared.file)
+                resolved.clips,
+                resolved.avatarCandidates ?? [],
+                resolved.voiceCandidates ?? [],
+                this.settings.avatars.defaultAvatarId,
+                this.settings.avatars.defaultVoiceId,
+                {
+                    title: ui('选择要生成的视频片段', 'Select clips to generate'),
+                    confirmText: ui('生成视频', 'Generate video')
+                },
+                {
+                    uploadAvatar: file => this.videoGenerationWorkflow.importAsset(file, 'image'),
+                    uploadVoice: file => this.videoGenerationWorkflow.importAsset(file, 'audio')
+                },
+                async (indices, binding) => {
+                    this.isProcessing = true;
+                    try {
+                        const selected = resolved.clips!.filter(clip => indices.includes(clip.index));
+                        const result = await this.videoGenerationWorkflow.runForClips(resolved.file!, selected, binding);
+                        await this.handleGeneratedShortVideo(result);
+                        if ((result.failureCount ?? 0) > 0) {
+                            new Notice(ui(`部分片段生成失败：${result.failureCount} 个`, `${result.failureCount} clip(s) failed`));
+                        }
+                    } finally {
+                        this.isProcessing = false;
+                    }
+                }
             ).open();
         } finally {
             this.isProcessing = false;
         }
     }
 
-    private async generateShortVideoFromPrompt(prompt: string, file?: ShortVideoWorkflowFile): Promise<void> {
+    async executeShortVideoMerge(): Promise<void> {
         if (this.isProcessing) {
             new Notice('正在处理中，请稍候...');
             return;
@@ -1008,22 +1130,96 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         this.isProcessing = true;
         try {
-            const result = await this.videoGenerationWorkflow.runWithPrompt(prompt, file);
-            if (result.success) {
-                new Notice(`短视频生成完成：${result.outputPath || ''}`);
-                if (result.outputPath) {
-                    const platforms = this.getVideoPublishingPlatforms();
-                    if (platforms.length > 0) {
-                        await this.openPublishingModal(platforms, {
-                            video: createVaultVideoMedia(result.outputPath)
-                        });
+            const resolved = await this.videoGenerationWorkflow.resolveMergeCandidates();
+            if (!resolved.success || !resolved.assets || !resolved.file) {
+                new Notice(`短视频合成失败：${resolved.error || '未知错误'}`);
+                return;
+            }
+            new VideoAssetSelectionModal(
+                this.app,
+                resolved.assets,
+                {
+                    title: ui('选择要合成的视频片段', 'Select clips to merge'),
+                    confirmText: ui('合成长视频', 'Merge video')
+                },
+                async selected => {
+                    this.isProcessing = true;
+                    try {
+                        const result = await this.videoGenerationWorkflow.mergeClips(resolved.file!, selected);
+                        if (result.success) {
+                            new Notice(`短视频合成完成：${result.outputPath || ''}`);
+                        } else {
+                            new Notice(`短视频合成失败：${result.error || '未知错误'}`);
+                        }
+                    } finally {
+                        this.isProcessing = false;
                     }
                 }
-            } else {
-                new Notice(`短视频生成失败：${result.error || '未知错误'}`);
-            }
+            ).open();
         } finally {
             this.isProcessing = false;
+        }
+    }
+
+    async executeDigitalHuman(): Promise<void> {
+        if (this.isProcessing) {
+            new Notice('正在处理中，请稍候...');
+            return;
+        }
+
+        this.isProcessing = true;
+        try {
+            const resolved = await this.avatarWorkflow.resolveCandidates();
+            if (!resolved.success || !resolved.candidates || !resolved.file) {
+                new Notice(`数字人口播失败：${resolved.error || '未知错误'}`);
+                return;
+            }
+            const fallbackScript = this.getSelectedText() || resolved.markdown || '';
+            new DigitalHumanModal(
+                this.app,
+                resolved.candidates,
+                fallbackScript,
+                this.settings.avatars.defaultAvatarId,
+                this.settings.avatars.defaultVoiceId,
+                {
+                    title: ui('数字人口播配置', 'Digital human presenter'),
+                    confirmText: ui('生成口播视频', 'Generate presenter video')
+                },
+                async selection => {
+                    this.isProcessing = true;
+                    try {
+                        const result = await this.avatarWorkflow.generate(resolved.file!, selection.avatar, selection.voice, selection.script);
+                        if (result.success) {
+                            new Notice(`数字人口播完成：${result.outputPath || ''}`);
+                            if (result.outputPath) {
+                                const platforms = this.getVideoPublishingPlatforms();
+                                if (platforms.length > 0) {
+                                    await this.openPublishingModal(platforms, { video: createVaultVideoMedia(result.outputPath) });
+                                }
+                            }
+                        } else {
+                            new Notice(`数字人口播失败：${result.error || '未知错误'}`);
+                        }
+                    } finally {
+                        this.isProcessing = false;
+                    }
+                }
+            ).open();
+        } finally {
+            this.isProcessing = false;
+        }
+    }
+
+    private notifyShortVideoBatch(result: VideoBatchResult, label: string): void {
+        if (result.success) {
+            const done = result.successCount ?? 0;
+            const fail = result.failureCount ?? 0;
+            new Notice(
+                ui(`${label}完成：成功 ${done}${fail ? `，失败 ${fail}` : ''}`,
+                    `${label} done: ${done} succeeded${fail ? `, ${fail} failed` : ''}`)
+            );
+        } else {
+            new Notice(`${label}失败：${result.error || '未知错误'}`);
         }
     }
 
@@ -1038,7 +1234,9 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         const names: Record<string, string> = {
             'wechat-insert-images': '公众号一键插入图片',
-            'generate-short-video': '一键生成短视频',
+            'generate-short-video': '生成短视频片段',
+            'merge-short-video': '一键合成短视频',
+            'generate-digital-human': '生成数字人口播',
             summarize: '总结',
             outline: '大纲',
             translate: '翻译',
@@ -1111,6 +1309,15 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         const selection = editor.getSelection();
         return selection || undefined;
+    }
+
+    /** 用给定文本替换当前编辑器选区；无选区或非笔记视图时返回 false。 */
+    replaceSelection(text: string): boolean {
+        const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+        const editor = view?.editor;
+        if (!editor || !editor.getSelection()) return false;
+        editor.replaceSelection(text);
+        return true;
     }
 
     private getSelectionPosition(which: 'from' | 'to'): { line: number; ch: number } | undefined {
@@ -1205,12 +1412,17 @@ class WorkbenchView extends ItemView {
     private historyListEl: HTMLElement | null = null;
     private publishingContainer: HTMLElement | null = null;
     private selectedPlatforms: Set<PublishingPlatform>;
-    private isRendered: boolean = false;
+    private knownDefaults: Set<PublishingPlatform>;
+    private tab: 'writing' | 'media' | 'publishing' | 'ai' = 'writing';
+    private tabPanel: HTMLElement | null = null;
+    private stopLocaleSubscription?: () => void;
+    private expandedCategories = new Set(['basic']);
 
     constructor(leaf: WorkspaceLeaf, plugin: AIWorkbenchPlugin) {
         super(leaf);
         this.plugin = plugin;
         this.selectedPlatforms = new Set(plugin.settings.publishing.defaultPlatforms);
+        this.knownDefaults = new Set([...this.selectedPlatforms].filter(platform => plugin.isPublishingPlatformConfigured(platform)));
     }
 
     getViewType(): string {
@@ -1225,285 +1437,827 @@ class WorkbenchView extends ItemView {
         return 'sparkles';
     }
 
-    async onOpen() {
-        this.render();
+    async onOpen(): Promise<void> {
+        const container = this.contentEl;
+        container.empty();
+        container.addClass('ai-workbench');
+        const viewContent = this.contentEl.parentElement;
+        viewContent?.classList.add('ai-workbench-view-content');
+        for (let node: Element | null = this.contentEl.parentElement; node; node = node.parentElement) {
+            if (node instanceof HTMLElement && node.classList.contains('workspace-leaf-content')) {
+                node.classList.add('ai-workbench-leaf-content');
+                break;
+            }
+        }
+        const header = container.createDiv({ cls: 'ai-workbench-header' });
+        header.createEl('h2', { text: ui('AI 工作台', 'AI Workbench') });
+        const settings = header.createEl('button', {
+            cls: 'clickable-icon',
+            attr: { 'aria-label': ui('模型设置', 'Model settings') }
+        });
+        setIcon(settings, 'settings');
+        settings.onclick = () => this.plugin.openWorkbenchSettings('models');
+        const navigation = container.createDiv({ cls: 'ai-workbench-navigation' });
+        const renderNavigation = () => {
+            header.querySelector('h2')!.textContent = ui('AI 工作台', 'AI Workbench');
+            settings.setAttribute('aria-label', ui('模型设置', 'Model settings'));
+            navigation.empty();
+            renderTabs(navigation, ui('任务', 'Tasks'), [
+                { id: 'writing', label: ui('写作', 'Writing') },
+                { id: 'media', label: ui('媒体', 'Media') },
+                { id: 'publishing', label: ui('发布', 'Publish') },
+                { id: 'ai', label: ui('AI', 'AI') }
+            ], this.tab, (tab, panel) => {
+                this.tab = tab;
+                this.tabPanel = panel;
+                this.renderPanel();
+            });
+        };
+        const history = container.createEl('details', { cls: 'ai-workbench-history' });
+        const summary = history.createEl('summary', { text: ui('最近操作', 'Recent activity') });
+        this.historyListEl = history.createDiv({ cls: 'ai-workbench-history-list' });
+        this.registerEvent(this.app.workspace.on('active-leaf-change', () => this.updateDynamicContent()));
+        this.registerEvent(this.app.workspace.on('file-open', () => this.updateDynamicContent()));
+        this.stopLocaleSubscription?.();
+        this.stopLocaleSubscription = i18n.subscribe(() => {
+            summary.textContent = ui('最近操作', 'Recent activity');
+            renderNavigation();
+        });
+        renderNavigation();
     }
 
-    private render() {
-        const container = this.containerEl.children[1] as HTMLElement;
-
-        // Only render static content once
-        if (!this.isRendered) {
-            container.empty();
-            container.addClass('ai-workbench');
-            this.renderStaticContent(container);
-            this.isRendered = true;
+    private renderPanel(): void {
+        if (!this.tabPanel) return;
+        const panel = this.tabPanel;
+        panel.empty();
+        this.publishingContainer = null;
+        if (this.tab === 'writing') this.renderWriting(panel);
+        if (this.tab === 'media') this.renderMedia(panel);
+        if (this.tab === 'ai') this.renderChat(panel);
+        if (this.tab === 'publishing') {
+            this.publishingContainer = panel.createDiv({ cls: 'ai-workbench-publishing' });
+            this.renderPublishingControls();
         }
-
-        // Always update dynamic content
         this.updateDynamicContent();
     }
 
-    /**
-     * Render static content (actions, buttons, etc.) - only once
-     */
-    private renderStaticContent(container: HTMLElement) {
-        // Header
-        const header = container.createDiv({ cls: 'ai-workbench-header' });
-        header.createEl('h2', { text: 'AI 工作台' });
-
-        // Current note info (will be updated dynamically)
-        this.noteInfoEl = container.createDiv({ cls: 'ai-workbench-note-info' });
-
-        // Quick actions
-        const actionsContainer = container.createDiv({ cls: 'ai-workbench-actions' });
-        actionsContainer.createEl('h3', { text: '快捷操作' });
-
-        const buttonsContainer = actionsContainer.createDiv({ cls: 'ai-workbench-buttons' });
-
-        const actions: { type: ActionType; label: string }[] = [
-            { type: 'summarize', label: '总结' },
-            { type: 'outline', label: '大纲' },
-            { type: 'translate', label: '翻译' },
-            { type: 'format', label: '格式化' },
-            { type: 'mindmap', label: '思维导图' },
-            { type: 'mermaid', label: 'Mermaid' }
+    private renderWriting(panel: HTMLElement): void {
+        const builtIn: Array<[ActionType, string, string]> = [
+            ['summarize', '总结', 'Summarize'],
+            ['outline', '大纲', 'Outline'],
+            ['translate', '翻译', 'Translate'],
+            ['format', '格式化', 'Format'],
+            ['mindmap', '思维导图', 'Mind map'],
+            ['mermaid', 'Mermaid', 'Mermaid']
         ];
+        const builtInOrder = this.plugin.settings.builtInOrder;
+        const orderedBuiltIn = [...builtIn].sort((a, b) => {
+            const ia = builtInOrder.indexOf(a[0]);
+            const ib = builtInOrder.indexOf(b[0]);
+            return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
+        });
+        const hiddenBuiltin = this.plugin.settings.hiddenBuiltinActions;
+        const visibleBuiltIn = orderedBuiltIn.filter(([type]) => !hiddenBuiltin.includes(type));
+        const hiddenCategories = this.plugin.settings.hiddenCategories;
+        const builtinHidden = hiddenCategories.includes('builtin');
 
-        for (const action of actions) {
-            const btn = buttonsContainer.createEl('button', {
-                cls: 'ai-workbench-action-btn',
-                text: action.label
-            });
-            btn.addEventListener('click', () => {
-                const selectedText = this.plugin['getSelectedText']();
-                this.plugin.executeAction(action.type, !!selectedText);
-            });
+        const writingPrompts = this.plugin.getCustomPromptsService().getEnabled()
+            .filter(prompt => prompt.automationAction !== 'xiaohongshu-format-publish');
+        const groups = this.groupByCategory(writingPrompts);
+        const visibleGroups = new Map([...groups].filter(([id]) => !hiddenCategories.includes(id)));
+        const templateHeader = panel.createDiv({ cls: 'ai-workbench-template-header' });
+        templateHeader.createEl('h3', { text: ui('模板', 'Templates') });
+        const newPromptBtn = templateHeader.createEl('button', {
+            cls: 'ai-workbench-entry-btn',
+            text: ui('新建', 'New')
+        });
+        newPromptBtn.onclick = () => {
+            new CustomPromptModal(this.app, async (prompt) => {
+                this.plugin.getCustomPromptsService().add(prompt);
+                await this.plugin.saveSettings();
+                this.plugin.refreshCustomPromptCommands();
+            }).open();
+        };
+        const importPresetBtn = templateHeader.createEl('button', {
+            cls: 'ai-workbench-entry-btn',
+            text: ui('导入预设', 'Import presets')
+        });
+        importPresetBtn.onclick = () => this.plugin['showPresetImportModal']();
+        const categories: Record<string, string> = {
+            basic: 'Editing', xiaohongshu: 'Xiaohongshu', video: 'Short video', wechat: 'WeChat',
+            translate: 'Translation', code: 'Code', other: 'Other', uncategorized: 'Uncategorized'
+        };
+        const toggleHidden = (categoryId: string) => {
+            const list = this.plugin.settings.hiddenCategories;
+            const idx = list.indexOf(categoryId);
+            if (idx >= 0) list.splice(idx, 1); else list.push(categoryId);
+            void this.plugin.saveSettings();
+        };
+
+        const groupList = panel.createDiv({ cls: 'ai-workbench-category-list' });
+
+        let dragCard: HTMLElement | null = null;
+        groupList.addEventListener('dragstart', event => {
+            if ((event.target as HTMLElement).closest('.builtin-action, .draggable-action')) return;
+            const card = (event.target as HTMLElement).closest('.ai-workbench-category');
+            if (card) { dragCard = card as HTMLElement; card.classList.add('dragging'); }
+        });
+        groupList.addEventListener('dragend', () => {
+            dragCard?.classList.remove('dragging');
+            dragCard = null;
+        });
+        groupList.addEventListener('dragover', event => {
+            event.preventDefault();
+            if (!dragCard) return;
+            const after = this.getDragAfterElement(groupList, event.clientY);
+            if (after == null) groupList.appendChild(dragCard);
+            else groupList.insertBefore(dragCard, after);
+        });
+        groupList.addEventListener('drop', event => {
+            event.preventDefault();
+            this.plugin.settings.categoryOrder = Array.from(groupList.querySelectorAll<HTMLElement>('.ai-workbench-category'))
+                .map(el => el.dataset.category ?? '');
+            void this.plugin.saveSettings();
+        });
+
+        let dragBtn: HTMLButtonElement | null = null;
+        panel.addEventListener('dragstart', event => {
+            const btn = (event.target as HTMLElement).closest('.draggable-action');
+            if (btn) { dragBtn = btn as HTMLButtonElement; btn.classList.add('btn-dragging'); }
+        });
+        panel.addEventListener('dragend', () => {
+            dragBtn?.classList.remove('btn-dragging');
+            dragBtn = null;
+        });
+
+        // 笔记处理卡片：与模板分组同款，纳入统一模块列表参与卡片级排序
+        if (!builtinHidden) {
+        const builtinCard = groupList.createEl('details', {
+            cls: 'ai-workbench-category ai-workbench-category--builtin'
+        });
+        builtinCard.dataset.category = 'builtin';
+        builtinCard.draggable = true;
+        builtinCard.open = true;
+        const builtinSummary = builtinCard.createEl('summary', {
+            text: ui('笔记处理', 'Note actions'),
+            cls: 'ai-workbench-category-header'
+        });
+        builtinSummary.createSpan({ cls: 'ai-workbench-category-grip', text: '⠿' });
+        const manageBtn = builtinSummary.createEl('button', {
+            cls: 'ai-workbench-category-eye',
+            attr: { title: ui('管理动作', 'Manage actions') }
+        });
+        setIcon(manageBtn, 'sliders-horizontal');
+        manageBtn.onclick = (event: MouseEvent) => {
+            event.stopPropagation();
+            new BuiltinActionsManageModal(this.app, {
+                builtIn,
+                overrides: this.plugin.settings.builtinActionOverrides,
+                hidden: hiddenBuiltin,
+                onEdit: (type, next) => {
+                    const overrides = this.plugin.settings.builtinActionOverrides;
+                    const clean: BuiltinActionOverride = {};
+                    if (next.name?.trim()) clean.name = next.name.trim();
+                    if (next.prompt?.trim()) clean.prompt = next.prompt.trim();
+                    if (next.outputMode) clean.outputMode = next.outputMode as BuiltinActionOverride['outputMode'];
+                    if (Object.keys(clean).length === 0) delete overrides[type];
+                    else overrides[type] = clean;
+                    void this.plugin.saveSettings();
+                },
+                onToggleHidden: (type) => {
+                    const idx = hiddenBuiltin.indexOf(type);
+                    if (idx >= 0) hiddenBuiltin.splice(idx, 1); else hiddenBuiltin.push(type);
+                    void this.plugin.saveSettings();
+                }
+            }).open();
+        };
+        const eyeBtn = builtinSummary.createEl('button', {
+            cls: 'ai-workbench-category-eye',
+            attr: { title: ui('隐藏模块', 'Hide module') }
+        });
+        setIcon(eyeBtn, 'eye-off');
+        eyeBtn.onclick = (event: MouseEvent) => {
+            event.stopPropagation();
+            toggleHidden('builtin');
+        };
+        const builtinActions = builtinCard.createDiv({ cls: 'ai-workbench-buttons' });
+
+        let dragBuiltin: HTMLButtonElement | null = null;
+        builtinActions.addEventListener('dragstart', event => {
+            const btn = (event.target as HTMLElement).closest('.builtin-action');
+            if (btn) { dragBuiltin = btn as HTMLButtonElement; btn.classList.add('btn-dragging'); }
+        });
+        builtinActions.addEventListener('dragend', () => {
+            dragBuiltin?.classList.remove('btn-dragging');
+            dragBuiltin = null;
+        });
+        builtinActions.addEventListener('dragover', event => {
+            event.preventDefault();
+            if (!dragBuiltin) return;
+            const after = this.getDragAfter(builtinActions, event.clientY, '.builtin-action:not(.btn-dragging)');
+            if (after == null) builtinActions.appendChild(dragBuiltin);
+            else builtinActions.insertBefore(dragBuiltin, after);
+        });
+        builtinActions.addEventListener('drop', event => {
+            event.preventDefault();
+            this.plugin.settings.builtInOrder = Array.from(builtinActions.querySelectorAll<HTMLElement>('.builtin-action'))
+                .map(el => el.dataset.action ?? '');
+            void this.plugin.saveSettings();
+        });
+
+        for (const [type, zh, en] of visibleBuiltIn) {
+            const override = this.plugin.settings.builtinActionOverrides[type];
+            const btn = this.actionButton(builtinActions, override?.name?.trim() || ui(zh, en), () => this.plugin.executeAction(type, !!this.plugin['getSelectedText']()));
+            btn.draggable = true;
+            btn.dataset.action = type;
+            btn.classList.add('builtin-action');
+        }
         }
 
-        // Custom Prompts - grouped by category
-        const customPrompts = this.plugin.getCustomPromptsService().getEnabled();
-        let renderedWeChatImageAction = false;
-        let renderedVideoGenerationAction = false;
-        if (customPrompts.length > 0) {
-            const grouped = this.groupByCategory(customPrompts);
-
-            for (const [categoryId, prompts] of grouped) {
-                const isWeChatCategory = categoryId === 'wechat';
-                const isVideoCategory = categoryId === 'video';
-                if (isWeChatCategory) renderedWeChatImageAction = true;
-                if (isVideoCategory) renderedVideoGenerationAction = true;
-                const categoryClass = categoryId
-                    .toLowerCase()
-                    .replace(/[^a-z0-9-]/g, '-')
-                    .replace(/-+/g, '-')
-                    .replace(/^-|-$/g, '') || 'uncategorized';
-                const category = PRESET_CATEGORIES.find(c => c.id === categoryId) || {
-                    id: categoryId,
-                    name: categoryId === 'uncategorized' ? '未分类' : categoryId,
-                    icon: '📌',
-                    description: ''
+        const hiddenBuiltinList = orderedBuiltIn.filter(([type]) => hiddenBuiltin.includes(type));
+        if (hiddenBuiltinList.length > 0) {
+            const tray = panel.createEl('details', { cls: 'ai-workbench-category-tray' });
+            tray.createEl('summary', {
+                text: ui(`已移除 ${hiddenBuiltinList.length} 个动作`, `Removed ${hiddenBuiltinList.length} actions`),
+                cls: 'ai-workbench-category-header'
+            });
+            const chipRow = tray.createDiv({ cls: 'ai-workbench-buttons' });
+            for (const [type, zh, en] of hiddenBuiltinList) {
+                const chip = chipRow.createEl('button', {
+                    cls: 'ai-workbench-action-btn custom',
+                    text: ui(zh, en)
+                });
+                chip.onclick = () => {
+                    const idx = hiddenBuiltin.indexOf(type);
+                    if (idx >= 0) hiddenBuiltin.splice(idx, 1);
+                    void this.plugin.saveSettings();
                 };
-
-                const categoryContainer = container.createDiv({
-                    cls: `ai-workbench-category ai-workbench-category--${categoryClass}`
-                });
-
-                const header = categoryContainer.createDiv({ cls: 'ai-workbench-category-header' });
-                header.createEl('span', {
-                    text: `${category.icon} ${category.name}`,
-                    cls: 'category-title'
-                });
-                header.createEl('span', {
-                    text: String(prompts.length + (isWeChatCategory ? 1 : 0) + (isVideoCategory ? 3 : 0)),
-                    cls: 'category-count'
-                });
-
-                const buttonsContainer = categoryContainer.createDiv({ cls: 'ai-workbench-buttons' });
-
-                for (const prompt of prompts) {
-                    const btn = buttonsContainer.createEl('button', {
-                        cls: 'ai-workbench-action-btn custom',
-                        text: prompt.name
-                    });
-                    btn.addEventListener('click', () => {
-                        this.plugin.executeCustomPrompt(prompt.id);
-                    });
-                }
-
-                if (isWeChatCategory) {
-                    const imageButton = buttonsContainer.createEl('button', {
-                        cls: 'ai-workbench-action-btn custom ai-workbench-wechat-images',
-                        text: '公众号一键插入图片'
-                    });
-                    imageButton.addEventListener('click', () => {
-                        this.plugin.executeWeChatImageInsertion();
-                    });
-                }
-
-                if (isVideoCategory) {
-                    const promptButton = buttonsContainer.createEl('button', {
-                        cls: 'ai-workbench-action-btn custom ai-workbench-generate-video-prompt',
-                        text: '生成视频提示词'
-                    });
-                    promptButton.addEventListener('click', () => {
-                        this.plugin.executeShortVideoPromptGeneration();
-                    });
-                    const imageButton = buttonsContainer.createEl('button', {
-                        cls: 'ai-workbench-action-btn custom ai-workbench-generate-video-image',
-                        text: '生成视频图片'
-                    });
-                    imageButton.addEventListener('click', () => {
-                        this.plugin.executeShortVideoImageGeneration();
-                    });
-                    const videoButton = buttonsContainer.createEl('button', {
-                        cls: 'ai-workbench-action-btn custom ai-workbench-generate-video',
-                        text: '一键生成短视频'
-                    });
-                    videoButton.addEventListener('click', () => {
-                        this.plugin.executeShortVideoGeneration();
-                    });
-                }
-
             }
         }
 
-        if (!renderedWeChatImageAction) {
-            const categoryContainer = container.createDiv({
-                cls: 'ai-workbench-category ai-workbench-category--wechat'
+        const order = this.plugin.settings.categoryOrder;
+        const orderedKeys = [...visibleGroups.keys()].sort((a, b) => {
+            const ia = order.indexOf(a);
+            const ib = order.indexOf(b);
+            return (ia < 0 ? Number.MAX_SAFE_INTEGER : ia) - (ib < 0 ? Number.MAX_SAFE_INTEGER : ib);
+        });
+        for (const categoryId of orderedKeys) {
+            const prompts = visibleGroups.get(categoryId)!;
+            const categoryClass = categoryId.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '') || 'uncategorized';
+            const group = groupList.createEl('details', {
+                cls: 'ai-workbench-category ai-workbench-category--' + categoryClass
             });
-            const header = categoryContainer.createDiv({ cls: 'ai-workbench-category-header' });
-            header.createEl('span', { text: '📰 公众号', cls: 'category-title' });
-            header.createEl('span', { text: '1', cls: 'category-count' });
-            const imageButtons = categoryContainer.createDiv({ cls: 'ai-workbench-buttons' });
-            const imageButton = imageButtons.createEl('button', {
-                cls: 'ai-workbench-action-btn custom ai-workbench-wechat-images',
-                text: '公众号一键插入图片'
+            group.dataset.category = categoryId;
+            group.draggable = true;
+            group.open = this.expandedCategories.has(categoryId);
+            group.ontoggle = () => {
+                if (group.open) this.expandedCategories.add(categoryId);
+                else this.expandedCategories.delete(categoryId);
+            };
+            const category = PRESET_CATEGORIES.find(item => item.id === categoryId);
+            const zh = category?.name ?? (categoryId === 'uncategorized' ? '未分类' : categoryId);
+            const summary = group.createEl('summary', {
+                text: ui(zh, categories[categoryId] ?? categoryId),
+                cls: 'ai-workbench-category-header'
             });
-            imageButton.addEventListener('click', () => {
-                this.plugin.executeWeChatImageInsertion();
+            summary.createSpan({ cls: 'ai-workbench-category-grip', text: '⠿' });
+            const eyeBtn = summary.createEl('button', {
+                cls: 'ai-workbench-category-eye',
+                attr: { title: ui('隐藏模块', 'Hide module') }
             });
-        }
-
-        if (!renderedVideoGenerationAction) {
-            const categoryContainer = container.createDiv({
-                cls: 'ai-workbench-category ai-workbench-category--video'
+            setIcon(eyeBtn, 'eye-off');
+            eyeBtn.onclick = (event: MouseEvent) => {
+                event.stopPropagation();
+                toggleHidden(categoryId);
+            };
+            const actions = group.createDiv({ cls: 'ai-workbench-buttons' });
+            actions.addEventListener('dragover', event => {
+                event.preventDefault();
+                actions.classList.add('drop-over');
+                if (!dragBtn) return;
+                const after = this.getDragAfterButton(actions, event.clientY);
+                if (after == null) actions.appendChild(dragBtn);
+                else actions.insertBefore(dragBtn, after);
             });
-            const header = categoryContainer.createDiv({ cls: 'ai-workbench-category-header' });
-            header.createEl('span', { text: '📱 短视频', cls: 'category-title' });
-            header.createEl('span', { text: '3', cls: 'category-count' });
-            const videoButtons = categoryContainer.createDiv({ cls: 'ai-workbench-buttons' });
-            const promptButton = videoButtons.createEl('button', {
-                cls: 'ai-workbench-action-btn custom ai-workbench-generate-video-prompt',
-                text: '生成视频提示词'
+            actions.addEventListener('dragleave', () => actions.classList.remove('drop-over'));
+            actions.addEventListener('drop', event => {
+                event.preventDefault();
+                actions.classList.remove('drop-over');
+                const promptId = dragBtn?.dataset.promptId;
+                if (!promptId) return;
+                const source = this.plugin.getCustomPromptsService().getById(promptId);
+                const sourceCategory = source?.category || 'uncategorized';
+                if (sourceCategory !== categoryId) {
+                    this.plugin.getCustomPromptsService().update(promptId, { category: categoryId });
+                } else {
+                    const orderedIds = Array.from(actions.querySelectorAll<HTMLElement>('.draggable-action'))
+                        .map(el => el.dataset.promptId ?? '');
+                    this.plugin.getCustomPromptsService().reorderCategory(categoryId, orderedIds);
+                }
+                void this.plugin.saveSettings();
             });
-            promptButton.addEventListener('click', () => {
-                this.plugin.executeShortVideoPromptGeneration();
-            });
-            const imageButton = videoButtons.createEl('button', {
-                cls: 'ai-workbench-action-btn custom ai-workbench-generate-video-image',
-                text: '生成视频图片'
-            });
-            imageButton.addEventListener('click', () => {
-                this.plugin.executeShortVideoImageGeneration();
-            });
-            const videoButton = videoButtons.createEl('button', {
-                cls: 'ai-workbench-action-btn custom ai-workbench-generate-video',
-                text: '一键生成短视频'
-            });
-            videoButton.addEventListener('click', () => {
-                this.plugin.executeShortVideoGeneration();
-            });
-        }
-
-        this.publishingContainer = container.createDiv({ cls: 'ai-workbench-publishing' });
-        this.renderPublishingControls();
-
-        // Claudian section
-        if (this.plugin.settings.claudian.showButton) {
-            const claudianContainer = container.createDiv({ cls: 'ai-workbench-claudian' });
-            claudianContainer.createEl('h3', { text: '高级操作' });
-
-            if (this.plugin.isClaudianAvailable()) {
-                const sendNoteBtn = claudianContainer.createEl('button', {
-                    cls: 'ai-workbench-claudian-btn primary',
-                    text: '📤 发送到 Claudian'
-                });
-                sendNoteBtn.addEventListener('click', () => {
-                    this.plugin.sendToClaudian();
-                });
-
-                const sendWithInstructionBtn = claudianContainer.createEl('button', {
-                    cls: 'ai-workbench-claudian-btn',
-                    text: '✏️ 发送并附带指令'
-                });
-                sendWithInstructionBtn.addEventListener('click', () => {
-                    this.showInstructionDialog();
-                });
-            } else {
-                const notAvailable = claudianContainer.createDiv({ cls: 'ai-workbench-claudian-unavailable' });
-                notAvailable.createEl('span', { text: 'Claudian 插件未安装或未启用' });
+            for (const prompt of prompts) {
+                const label = prompt.automationAction === 'xiaohongshu-format'
+                    ? ui('小红书自动排版', 'Format Xiaohongshu draft') : prompt.name;
+                const btn = this.actionButton(actions, label, () => this.plugin.executeCustomPrompt(prompt.id), 'custom');
+                btn.draggable = true;
+                btn.dataset.promptId = prompt.id;
+                btn.classList.add('draggable-action');
             }
-
-            const backupBtn = claudianContainer.createEl('button', {
-                cls: 'ai-workbench-claudian-btn',
-                text: '📦 备份管理'
-            });
-            backupBtn.addEventListener('click', () => {
-                this.plugin.getBackupManager().showBackupModal();
-            });
         }
+        const hiddenIds = [...groups.keys(), ...(builtinHidden ? ['builtin'] : [])].filter(id => hiddenCategories.includes(id));
+        if (hiddenIds.length > 0) {
+            const tray = panel.createEl('details', { cls: 'ai-workbench-category-tray' });
+            tray.createEl('summary', {
+                text: ui(`已隐藏 ${hiddenIds.length} 个模块`, `Hidden ${hiddenIds.length} modules`),
+                cls: 'ai-workbench-category-header'
+            });
+            const chipRow = tray.createDiv({ cls: 'ai-workbench-buttons' });
+            for (const id of hiddenIds) {
+                const cat = PRESET_CATEGORIES.find(c => c.id === id);
+                const label = id === 'builtin' ? ui('笔记处理', 'Note actions') : (cat?.name ?? id);
+                const chip = chipRow.createEl('button', {
+                    cls: 'ai-workbench-action-btn custom',
+                    text: label
+                });
+                chip.onclick = () => toggleHidden(id);
+            }
+        }
+        if (this.plugin.settings.claudian.showButton && this.plugin.isClaudianAvailable()) {
+            panel.createEl('h3', { text: 'Claudian' });
+            const actions = panel.createDiv({ cls: 'ai-workbench-buttons' });
+            this.actionButton(actions, ui('发送笔记', 'Send note'), () => this.plugin.sendToClaudian());
+            this.actionButton(actions, ui('发送并附带指令', 'Send with instructions'), () => this.showInstructionDialog());
+        }
+    }
 
-        // History
-        const historyContainer = container.createDiv({ cls: 'ai-workbench-history' });
-        historyContainer.createEl('h3', { text: '最近操作' });
-        this.historyListEl = historyContainer.createDiv({ cls: 'ai-workbench-history-list' });
-
-        // Register event for updating note info when switching files
-        this.registerEvent(
-            this.app.workspace.on('active-leaf-change', () => {
-                this.updateDynamicContent();
-            })
-        );
+    private renderMedia(panel: HTMLElement): void {
+        const article = panel.createDiv({ cls: 'ai-workbench-media-section' });
+        article.createEl('h3', { text: ui('公众号配图', 'WeChat article images') });
+        this.actionButton(article, ui('一键为文章配图', 'Illustrate article'),
+            () => this.plugin.executeWeChatImageInsertion(), 'ai-workbench-wechat-images');
+        const video = panel.createDiv({ cls: 'ai-workbench-media-section' });
+        video.createEl('h3', { text: ui('短视频', 'Short video') });
+        const actions = video.createDiv({ cls: 'ai-workbench-media-actions' });
+        this.actionButton(actions, ui('生成视频提示词', 'Prepare video prompt'),
+            () => this.plugin.executeShortVideoPromptGeneration(), 'ai-workbench-generate-video-prompt');
+        this.actionButton(actions, ui('生成参考图', 'Generate reference image'),
+            () => this.plugin.executeShortVideoImageGeneration(), 'ai-workbench-generate-video-image');
+        this.actionButton(actions, ui('生成短视频片段', 'Generate clips'),
+            () => this.plugin.executeShortVideoGeneration(), 'ai-workbench-generate-video');
+        this.actionButton(actions, ui('一键合成短视频', 'Merge video'),
+            () => this.plugin.executeShortVideoMerge(), 'mod-cta ai-workbench-merge-video');
+        const avatar = panel.createDiv({ cls: 'ai-workbench-media-section' });
+        avatar.createEl('h3', { text: ui('数字人口播', 'Digital human') });
+        const avatarActions = avatar.createDiv({ cls: 'ai-workbench-media-actions' });
+        this.actionButton(avatarActions, ui('生成数字人口播', 'Generate presenter video'),
+            () => this.plugin.executeDigitalHuman(), 'mod-cta ai-workbench-generate-avatar');
     }
 
     /**
-     * Update dynamic content (current note, history) - called on every change
+     * AI 对话面板：选择接入后端，在侧栏内直接对话。
      */
-    private updateDynamicContent() {
-        // Update current note info
-        if (this.noteInfoEl) {
-            this.noteInfoEl.empty();
-            const file = this.app.workspace.getActiveFile();
-            if (file) {
-                this.noteInfoEl.createEl('span', { text: '当前笔记: ' });
-                this.noteInfoEl.createEl('strong', { text: file.basename });
-            } else {
-                this.noteInfoEl.createEl('span', { text: '未打开笔记', cls: 'muted' });
-            }
-        }
+    private renderChat(panel: HTMLElement): void {
+        panel.addClass('ai-workbench-chat-panel');
+        const chat = this.plugin.settings.chat;
+        const getSession = (): ChatSession =>
+            chat.sessions.find(s => s.id === chat.activeSessionId) ?? chat.sessions[0];
+        const sessionTitle = (s: ChatSession) => s.title || ui('新会话', 'New conversation');
 
-        // Update history
-        if (this.historyListEl) {
-            this.renderHistory(this.historyListEl);
+        const switchSession = (id: string) => {
+            chat.activeSessionId = id;
+            void this.plugin.persistChatSettings();
+            resetRetrySnapshot();
+            renderLog();
+        };
+        const createSession = () => {
+            const s = createChatSession('');
+            chat.sessions.push(s);
+            chat.activeSessionId = s.id;
+            void this.plugin.persistChatSettings();
+            resetRetrySnapshot();
+            renderSessionMenu();
+            renderLog();
+        };
+        const renameSession = () => {
+            const s = getSession();
+            new RenameSessionModal(this.app, sessionTitle(s), (title) => {
+                s.title = title.trim();
+                s.updatedAt = Date.now();
+                void this.plugin.persistChatSettings();
+                renderSessionMenu();
+            }).open();
+        };
+        const removeSession = () => {
+            if (chat.sessions.length <= 1) {
+                new Notice(ui('至少保留一个会话', 'Keep at least one conversation'));
+                return;
+            }
+            if (!window.confirm(ui('确定删除当前会话吗？', 'Delete this conversation?'))) return;
+            const idx = chat.sessions.findIndex(s => s.id === chat.activeSessionId);
+            chat.sessions.splice(idx, 1);
+            chat.activeSessionId = chat.sessions[Math.max(0, idx - 1)].id;
+            void this.plugin.persistChatSettings();
+            resetRetrySnapshot();
+            renderSessionMenu();
+            renderLog();
+        };
+
+        const applyProfile = (id: string) => {
+            this.plugin.settings.activeProfile.chat = id;
+            syncActiveProfileToLegacy(this.plugin.settings);
+            (this.plugin as unknown as { aiService: AIService }).aiService.updateSettings(this.plugin.settings.api);
+            void this.plugin.persistChatSettings();
+            renderModelMenu();
+        };
+
+        const log = panel.createDiv({ cls: 'ai-workbench-chat-log' });
+
+        const renderBubble = (bubble: HTMLElement, text: string) => {
+            bubble.empty();
+            const file = this.app.workspace.getActiveFile();
+            void MarkdownRenderer.renderMarkdown(text, bubble, file?.path ?? '', this.plugin);
+        };
+
+        const appendToNote = async (text: string) => {
+            const file = this.app.workspace.getActiveFile();
+            if (!file || file.extension !== 'md') {
+                new Notice(ui('请先打开一篇 Markdown 笔记', 'Open a Markdown note first.'));
+                return;
+            }
+            await (this.plugin as unknown as { fileService: FileService }).fileService.append(
+                file, text, ui('AI 回答', 'AI answer')
+            );
+            new Notice(ui('已追加到当前笔记', 'Appended to the current note'));
+        };
+
+        const replaceSelectionInNote = (text: string) => {
+            const file = this.app.workspace.getActiveFile();
+            if (!file || file.extension !== 'md') {
+                new Notice(ui('请先打开一篇 Markdown 笔记', 'Open a Markdown note first.'));
+                return;
+            }
+            const replaced = (this.plugin as unknown as { replaceSelection: (t: string) => boolean }).replaceSelection(text);
+            new Notice(replaced
+                ? ui('已替换选区', 'Selection replaced')
+                : ui('当前没有选区，请先选中要替换的文字', 'No selection to replace'));
+        };
+
+        let lastPrompt = '';
+        let lastContext = '';
+        const resetRetrySnapshot = () => { lastPrompt = ''; lastContext = ''; };
+        let streamController: AbortController | null = null;
+        let streaming = false;
+
+        const createBotBubble = () => {
+            const msg = log.createDiv({ cls: 'ai-workbench-chat-msg is-bot' });
+            msg.createDiv({ cls: 'avatar', text: 'AI' });
+            const body = msg.createDiv({ cls: 'msg-body' });
+            const bubble = body.createDiv({ cls: 'bubble' });
+            log.scrollTop = log.scrollHeight;
+            return { msg, body, bubble };
+        };
+
+        const attachBotActions = (body: HTMLElement, text: string, opts?: { error?: boolean; aborted?: boolean }) => {
+            const actions = body.createDiv({ cls: 'msg-actions' });
+            const copyBtn = actions.createEl('button', { cls: 'ghost-btn', text: ui('复制', 'Copy') });
+            copyBtn.onclick = () => { void navigator.clipboard?.writeText(text); new Notice(ui('已复制到剪贴板', 'Copied to clipboard')); };
+            const appendBtn = actions.createEl('button', { cls: 'ghost-btn', text: ui('追加到笔记', 'Append to note') });
+            appendBtn.onclick = () => void appendToNote(text);
+            const replaceBtn = actions.createEl('button', { cls: 'ghost-btn', text: ui('替换选区', 'Replace selection') });
+            replaceBtn.onclick = () => replaceSelectionInNote(text);
+            if (opts?.error || opts?.aborted) {
+                const retryBtn = actions.createEl('button', { cls: 'ghost-btn mod-warning', text: ui('重试', 'Retry') });
+                retryBtn.onclick = () => void resend();
+            }
+        };
+
+        const appendMsg = (role: 'user' | 'bot', text: string, opts?: { error?: boolean }) => {
+            if (role === 'user') {
+                const msg = log.createDiv({ cls: 'ai-workbench-chat-msg is-user' });
+                msg.createDiv({ cls: 'avatar', text: ui('我', 'Me') });
+                const body = msg.createDiv({ cls: 'msg-body' });
+                body.createDiv({ cls: 'bubble' }).textContent = text;
+                log.scrollTop = log.scrollHeight;
+                return msg;
+            }
+            const { body, bubble } = createBotBubble();
+            if (opts?.error) bubble.classList.add('is-error');
+            renderBubble(bubble, text);
+            attachBotActions(body, text, opts);
+            return body.closest('.ai-workbench-chat-msg') as HTMLElement;
+        };
+
+        const recordMessage = (role: 'user' | 'bot', text: string, error = false) => {
+            const sess = getSession();
+            sess.messages.push({ role, text, timestamp: Date.now(), error });
+            if (sess.messages.length > 100) sess.messages = sess.messages.slice(-100);
+            sess.updatedAt = Date.now();
+            if (!sess.title && role === 'user') sess.title = text.slice(0, 12);
+            void this.plugin.persistChatSettings();
+        };
+
+        const renderLog = () => {
+            log.empty();
+            const sess = getSession();
+            if (!sess || sess.messages.length === 0) {
+                appendMsg('bot', ui('你好，已接入所选后端，可以直接提问。', 'Hi. Connect to the selected backend and ask a question.'));
+            } else {
+                for (const m of sess.messages) appendMsg(m.role, m.text, { error: !!m.error });
+            }
+        };
+        renderLog();
+
+        const optionsRow = panel.createDiv({ cls: 'ai-workbench-chat-options' });
+        const opts = optionsRow.createEl('span');
+        const noteLabel = opts.createEl('label');
+        const noteCheck = noteLabel.createEl('input', { type: 'checkbox' });
+        noteCheck.checked = chat.attachNote;
+        noteCheck.onchange = () => {
+            chat.attachNote = noteCheck.checked;
+            void this.plugin.persistChatSettings();
+        };
+        noteLabel.appendText(ui('附带当前笔记', 'Attach current note'));
+        const selLabel = opts.createEl('label');
+        const selCheck = selLabel.createEl('input', { type: 'checkbox' });
+        selCheck.checked = chat.attachSelection;
+        selCheck.onchange = () => {
+            chat.attachSelection = selCheck.checked;
+            void this.plugin.persistChatSettings();
+        };
+        selLabel.appendText(ui('附带选区', 'Attach selection'));
+        const newSessionIconBtn = optionsRow.createEl('button', {
+            cls: 'ghost-btn',
+            attr: { title: ui('新建会话', 'New conversation') }
+        });
+        setIcon(newSessionIconBtn, 'plus');
+        newSessionIconBtn.onclick = () => createSession();
+        const clearBtn = optionsRow.createEl('button', { cls: 'ghost-btn', text: ui('清空会话', 'Clear conversation') });
+        clearBtn.onclick = () => {
+            if (streaming) streamController?.abort();
+            const sess = getSession();
+            if (!sess || sess.messages.length === 0) return;
+            if (!window.confirm(ui('确定清空当前会话记录吗？', 'Clear the current conversation?'))) return;
+            sess.messages = [];
+            sess.updatedAt = Date.now();
+            resetRetrySnapshot();
+            void this.plugin.persistChatSettings();
+            renderLog();
+        };
+        const inputZone = panel.createDiv({ cls: 'ai-workbench-chat-input-zone' });
+
+        const quickRow = inputZone.createDiv({ cls: 'ai-workbench-chat-quick' });
+        const quickPool = [
+            ui('润色这段文字', 'Polish this text'),
+            ui('改成小红书风格', 'Rewrite for Xiaohongshu'),
+            ui('生成几个标题', 'Generate several titles'),
+            ui('总结要点', 'Summarize the key points'),
+            ui('提炼待办事项', 'Extract action items'),
+            ui('检查逻辑漏洞', 'Check logic gaps'),
+            ui('扩写成完整段落', 'Expand into a paragraph'),
+            ui('改成汇报口径', 'Rewrite for a report'),
+            ui('生成摘要提纲', 'Generate an outline'),
+            ui('改成口语化表达', 'Make it conversational')
+        ];
+        const renderQuick = () => {
+            quickRow.empty();
+            [...quickPool].sort(() => Math.random() - 0.5).slice(0, 3).forEach(q => {
+                const chip = quickRow.createEl('button', { cls: 'quick-ask', text: q });
+                chip.onclick = () => { input.value = q + '：'; input.focus(); autoGrow(); };
+            });
+        };
+        renderQuick();
+
+        const input = inputZone.createEl('textarea', {
+            cls: 'ai-workbench-chat-input',
+            attr: { placeholder: ui('输入消息，回车发送，Shift+回车换行…', 'Type a message, Enter to send…') }
+        });
+        const autoGrow = () => {
+            input.style.height = 'auto';
+            input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+        };
+        input.addEventListener('input', autoGrow);
+
+        // 会话弹层
+        const sessionPop = inputZone.createDiv({ cls: 'ai-workbench-chat-pop' });
+        const sessionList = sessionPop.createDiv();
+        const sessionFoot = sessionPop.createDiv({ cls: 'pop-foot' });
+        const sessionNewBtn = sessionFoot.createEl('button', { text: ui('新建', 'New') });
+        sessionNewBtn.onclick = () => createSession();
+        const sessionRenameBtn = sessionFoot.createEl('button', { text: ui('重命名', 'Rename') });
+        sessionRenameBtn.onclick = () => renameSession();
+        const sessionRemoveBtn = sessionFoot.createEl('button', { cls: 'mod-warning', text: ui('删除', 'Delete') });
+        sessionRemoveBtn.onclick = () => removeSession();
+
+        // 模型档案弹层
+        const modelPop = inputZone.createDiv({ cls: 'ai-workbench-chat-pop' });
+        const modelList = modelPop.createDiv();
+
+        const renderSessionMenu = () => {
+            sessionList.empty();
+            for (const s of chat.sessions) {
+                const item = sessionList.createEl('div', { cls: 'pop-item' });
+                if (s.id === chat.activeSessionId) item.addClass('active');
+                item.createSpan({ cls: 'pi-name', text: sessionTitle(s) });
+                item.onclick = () => switchSession(s.id);
+            }
+        };
+        const renderModelMenu = () => {
+            modelList.empty();
+            const profiles = this.plugin.settings.profiles.filter(p => p.kind === 'chat');
+            if (profiles.length === 0) {
+                const empty = modelList.createDiv({ cls: 'pop-item' });
+                empty.createSpan({ cls: 'pi-sub', text: ui('暂无文本模型档案，请在设置中新建。', 'No text model profile; add one in settings.') });
+                return;
+            }
+            for (const p of profiles) {
+                const item = modelList.createEl('div', { cls: 'pop-item' });
+                if (p.id === this.plugin.settings.activeProfile.chat) item.addClass('active');
+                item.createSpan({ cls: 'pi-name', text: p.name?.trim() || p.model || p.id });
+                item.onclick = () => applyProfile(p.id);
+            }
+        };
+        const modelFoot = modelPop.createDiv({ cls: 'pop-foot' });
+        const manageModelBtn = modelFoot.createEl('button', { text: ui('管理模型档案', 'Manage models') });
+        manageModelBtn.onclick = () => this.plugin.openWorkbenchSettings('models');
+        renderSessionMenu();
+        renderModelMenu();
+
+        const inputBar = inputZone.createDiv({ cls: 'ai-workbench-chat-actions' });
+        const sessionBtn = inputBar.createEl('button', { cls: 'bar-btn', attr: { title: ui('会话', 'Conversation') } });
+        setIcon(sessionBtn, 'messages-square');
+        const sessionBtnName = sessionBtn.createSpan({ cls: 'name' });
+        const modelBtn = inputBar.createEl('button', { cls: 'bar-btn', attr: { title: ui('模型档案', 'Model profile') } });
+        setIcon(modelBtn, 'cpu');
+        const modelBtnName = modelBtn.createSpan({ cls: 'name' });
+        const refreshBarLabels = () => {
+            sessionBtnName.textContent = sessionTitle(getSession());
+            const active = activeModel(this.plugin.settings, 'chat');
+            modelBtnName.textContent = active ? (active.model || active.name) : ui('未配置', 'None');
+            modelBtn.style.display = chat.backend === 'model' ? '' : 'none';
+        };
+        refreshBarLabels();
+
+        const closePops = () => { sessionPop.classList.remove('open'); modelPop.classList.remove('open'); };
+        sessionBtn.onclick = (e) => { e.stopPropagation(); closePops(); sessionPop.classList.toggle('open'); };
+        modelBtn.onclick = (e) => { e.stopPropagation(); closePops(); modelPop.classList.toggle('open'); };
+        this.registerDomEvent(document, 'click', (e: MouseEvent) => {
+            if (!inputZone.contains(e.target as Node)) closePops();
+        });
+
+        const sendBtn = inputBar.createEl('button', { cls: 'mod-cta ai-workbench-chat-send', text: ui('发送', 'Send') });
+
+        const readContext = async (): Promise<string> => {
+            let context = '';
+            const selection = (this.plugin as unknown as { getSelectedText?: () => string | undefined }).getSelectedText?.();
+            if (selCheck.checked && selection) context += selection;
+            const file = this.app.workspace.getActiveFile();
+            if (noteCheck.checked && file) {
+                const content = await this.app.vault.read(file);
+                context = context ? context + '\n\n---\n\n' + content : content;
+            }
+            return context;
+        };
+
+        const setStreamingUI = (on: boolean) => {
+            streaming = on;
+            sendBtn.classList.toggle('is-stop', on);
+            sendBtn.textContent = on ? ui('停止', 'Stop') : ui('发送', 'Send');
+            sendBtn.disabled = false;
+        };
+
+        const submit = async (prompt: string, context: string) => {
+            lastPrompt = prompt;
+            lastContext = context;
+            setStreamingUI(true);
+            const created = createBotBubble();
+            const cursor = created.body.createSpan({ cls: 'stream-cursor' });
+            let replyText = '';
+            let error = false;
+            let aborted = false;
+            streamController = new AbortController();
+            try {
+                if (chat.backend === 'claudian') {
+                    await this.plugin.sendSelectionToClaudian(context || prompt, prompt);
+                    replyText = ui('已发送到 Claudian，请在其面板查看结果。', 'Sent to Claudian; check its panel for the result.');
+                } else {
+                    const response = await this.plugin.chatStream(prompt, context, delta => {
+                        replyText += delta;
+                        created.bubble.textContent = replyText;
+                        log.scrollTop = log.scrollHeight;
+                    }, streamController.signal);
+                    if (response.aborted) aborted = true;
+                    else if (response.success && response.content) replyText = response.content;
+                    else {
+                        replyText = ui('出错了：', 'Error: ') + (response.error || '');
+                        if (response.detail) replyText += '\n' + response.detail;
+                        error = true;
+                    }
+                }
+            } catch (err) {
+                if (streamController.signal.aborted) aborted = true;
+                else { error = true; replyText = ui('出错了：', 'Error: ') + (err instanceof Error ? err.message : String(err)); }
+            } finally {
+                streamController = null;
+                cursor.remove();
+                setStreamingUI(false);
+                if (!replyText) {
+                    created.msg.remove();
+                } else {
+                    if (error) created.bubble.classList.add('is-error');
+                    if (aborted) created.bubble.classList.add('is-stopped');
+                    renderBubble(created.bubble, replyText);
+                    attachBotActions(created.body, replyText, { error, aborted });
+                    recordMessage('bot', replyText, error);
+                }
+            }
+        };
+
+        const resend = () => {
+            if (lastPrompt && !streaming) void submit(lastPrompt, lastContext);
+        };
+
+        const send = async () => {
+            if (streaming) { streamController?.abort(); return; }
+            const prompt = input.value.trim();
+            if (!prompt) return;
+            appendMsg('user', prompt);
+            recordMessage('user', prompt);
+            input.value = '';
+            const context = await readContext();
+            await submit(prompt, context);
+        };
+
+        sendBtn.onclick = () => void send();
+        input.addEventListener('keydown', (event: KeyboardEvent) => {
+            if (event.key === 'Enter' && !event.shiftKey) {
+                event.preventDefault();
+                void send();
+            }
+        });
+    }
+
+    private actionButton(container: HTMLElement, label: string, run: () => void, cls = ''): HTMLButtonElement {
+        const button = container.createEl('button', { cls: 'ai-workbench-action-btn ' + cls, text: label });
+        button.disabled = this.app.workspace.getActiveFile()?.extension !== 'md';
+        button.onclick = run;
+        return button;
+    }
+
+    private getDragAfterElement(container: HTMLElement, y: number): Element | null {
+        const els = Array.from(container.querySelectorAll<HTMLElement>('.ai-workbench-category:not(.dragging)'));
+        let closest: { offset: number; element: Element | null } = { offset: Number.NEGATIVE_INFINITY, element: null };
+        for (const el of els) {
+            const box = el.getBoundingClientRect();
+            const offset = y - box.top;
+            if (offset < 0 && offset > closest.offset) closest = { offset, element: el };
         }
-        this.renderPublishingControls();
+        return closest.element;
+    }
+
+    private getDragAfterButton(container: HTMLElement, y: number): Element | null {
+        return this.getDragAfter(container, y, '.draggable-action:not(.btn-dragging)');
+    }
+
+    private getDragAfter(container: HTMLElement, y: number, selector: string): Element | null {
+        const els = Array.from(container.querySelectorAll<HTMLElement>(selector));
+        let closest: { offset: number; element: Element | null } = { offset: Number.NEGATIVE_INFINITY, element: null };
+        for (const el of els) {
+            const box = el.getBoundingClientRect();
+            const offset = y - box.top;
+            if (offset < 0 && offset > closest.offset) closest = { offset, element: el };
+        }
+        return closest.element;
+    }
+
+    private updateDynamicContent(): void {
+        const file = this.app.workspace.getActiveFile();
+        if (this.noteInfoEl) {
+            this.noteInfoEl.setText(file?.extension === 'md' ? file.basename : ui('请打开一篇 Markdown 笔记', 'Open a Markdown note'));
+            this.noteInfoEl.title = file?.path ?? '';
+        }
+        this.tabPanel?.querySelectorAll<HTMLButtonElement>('.ai-workbench-action-btn').forEach(button => {
+            button.disabled = file?.extension !== 'md';
+        });
+        const publish = this.publishingContainer?.querySelector<HTMLButtonElement>('.ai-workbench-publish-button');
+        if (publish) publish.disabled = file?.extension !== 'md' || this.selectedPlatforms.size === 0;
+        if (this.historyListEl) this.renderHistory(this.historyListEl);
     }
 
     refreshPublishingControls(): void {
-        for (const platform of this.plugin.settings.publishing.defaultPlatforms) {
-            if (this.plugin.isPublishingPlatformConfigured(platform)) {
-                this.selectedPlatforms.add(platform);
-            }
+        const enabled = this.plugin.settings.publishing.defaultPlatforms.filter(p => this.plugin.isPublishingPlatformConfigured(p));
+        this.selectedPlatforms = new Set([...this.selectedPlatforms].filter(p => this.plugin.isPublishingPlatformConfigured(p)));
+        for (const platform of enabled) {
+            if (!this.knownDefaults.has(platform)) this.selectedPlatforms.add(platform);
         }
-        this.renderPublishingControls();
+        this.knownDefaults = new Set(enabled);
+        this.renderPanel();
     }
 
     private renderPublishingControls(): void {
         if (!this.publishingContainer) return;
         const container = this.publishingContainer;
         container.empty();
-
         const header = container.createDiv({ cls: 'ai-workbench-publishing-header' });
         header.createEl('h3', { text: t('publishing.publishToDraft') });
         const settingsButton = header.createEl('button', {
@@ -1511,7 +2265,7 @@ class WorkbenchView extends ItemView {
             attr: { 'aria-label': t('settings.publishingPlatforms') }
         });
         setIcon(settingsButton, 'settings');
-        settingsButton.addEventListener('click', () => this.plugin.openPublishingSettings());
+        settingsButton.onclick = () => this.plugin.openPublishingSettings();
 
         const grid = container.createDiv({ cls: 'ai-workbench-platform-grid' });
         const getPlatformLabel = (platform: PublishingPlatform): string => {
@@ -1537,7 +2291,8 @@ class WorkbenchView extends ItemView {
                 ].filter(Boolean).join(' '),
                 attr: {
                     'aria-pressed': String(selected),
-                    'aria-disabled': String(!configured)
+                    'aria-disabled': String(!configured),
+                    'data-platform': platform
                 }
             });
             const icon = button.createSpan({ cls: 'ai-workbench-platform-check' });
@@ -1556,22 +2311,21 @@ class WorkbenchView extends ItemView {
                     this.selectedPlatforms.add(platform);
                 }
                 this.renderPublishingControls();
+                this.publishingContainer?.querySelector<HTMLButtonElement>('[data-platform="' + platform + '"]')?.focus();
             });
         }
 
         const footer = container.createDiv({ cls: 'ai-workbench-publishing-footer' });
-        footer.createSpan({ text: `已选择 ${this.selectedPlatforms.size} 个平台` });
+
         const publishButton = footer.createEl('button', {
             cls: 'mod-cta ai-workbench-publish-button'
         });
         const publishIcon = publishButton.createSpan();
         setIcon(publishIcon, 'send');
         publishButton.createSpan({
-            text: this.selectedPlatforms.size > 0
-                ? `编辑并发布 ${this.selectedPlatforms.size} 个草稿`
-                : '编辑并发布'
+            text: ui('编辑并保存草稿', 'Edit and save drafts')
         });
-        publishButton.disabled = this.selectedPlatforms.size === 0;
+        publishButton.disabled = this.selectedPlatforms.size === 0 || this.app.workspace.getActiveFile()?.extension !== 'md';
         publishButton.addEventListener('click', () => {
             this.plugin.openPublishingModal([...this.selectedPlatforms]);
         });
@@ -1612,19 +2366,19 @@ class WorkbenchView extends ItemView {
         const history = this.plugin.getHistory();
 
         if (history.length === 0) {
-            container.createEl('p', { text: '暂无操作记录', cls: 'muted' });
+            container.createEl('p', { text: ui('暂无操作记录', 'No recent activity'), cls: 'muted' });
             return;
         }
 
         for (const entry of history.slice(0, 5)) {
             const item = container.createDiv({ cls: 'ai-workbench-history-item' });
-            const time = new Date(entry.timestamp).toLocaleTimeString('zh-CN', {
+            const time = new Date(entry.timestamp).toLocaleTimeString(i18n.getLanguage(), {
                 hour: '2-digit',
                 minute: '2-digit'
             });
 
             item.createEl('span', { text: time, cls: 'time' });
-            item.createEl('span', { text: entry.actionName + (entry.isSelection ? ' (选)' : '') });
+            item.createEl('span', { text: entry.actionName + (entry.isSelection ? ui('（选区）', ' (selection)') : '') });
             item.createEl('span', { text: entry.noteTitle, cls: 'note' });
 
             if (entry.success) {
@@ -1643,7 +2397,383 @@ class WorkbenchView extends ItemView {
     }
 
     async onClose() {
-        // Cleanup
+        this.stopLocaleSubscription?.();
+        this.stopLocaleSubscription = undefined;
+        this.tabPanel = this.noteInfoEl = this.historyListEl = this.publishingContainer = null;
+    }
+}
+
+/**
+ * 片段选择弹窗：逐个勾选或全选，批量生成参考图 / 视频。
+ */
+class ClipSelectionModal extends Modal {
+    private selected: Set<number>;
+
+    constructor(
+        app: App,
+        private clips: VideoClip[],
+        private options: { title: string; confirmText: string },
+        private onConfirm: (indices: number[]) => void
+    ) {
+        super(app);
+        this.selected = new Set(clips.map(clip => clip.index));
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass('ai-workbench-modal');
+
+        contentEl.createEl('h2', { text: this.options.title });
+        contentEl.createEl('p', {
+            text: ui('勾选需要生成的片段，可逐个选择，也可全选一次生成全部。',
+                'Check the clips to generate; pick them individually or select all.'),
+            cls: 'setting-item-description'
+        });
+
+        const bar = contentEl.createDiv({ cls: 'preset-actions' });
+        const allButton = bar.createEl('button', { text: ui('全选', 'Select all') });
+        const noneButton = bar.createEl('button', { text: ui('全不选', 'Clear') });
+
+        const list = contentEl.createDiv({ cls: 'preset-categories' });
+        const countEl = contentEl.createDiv({ cls: 'preset-count' });
+
+        const updateCount = () => {
+            countEl.textContent = ui(`已选择 ${this.selected.size} 个`, `${this.selected.size} selected`);
+        };
+
+        const render = () => {
+            list.empty();
+            for (const clip of this.clips) {
+                const item = list.createDiv({
+                    cls: 'preset-item' + (this.selected.has(clip.index) ? ' selected' : '')
+                });
+                const checkbox = item.createEl('input', { type: 'checkbox' });
+                checkbox.checked = this.selected.has(clip.index);
+                checkbox.addEventListener('change', () => {
+                    if (checkbox.checked) {
+                        this.selected.add(clip.index);
+                    } else {
+                        this.selected.delete(clip.index);
+                    }
+                    item.toggleClass('selected', checkbox.checked);
+                    updateCount();
+                });
+
+                const info = item.createDiv({ cls: 'preset-info' });
+                info.createEl('strong', { text: `片段 ${clip.index + 1}：${clip.title}` });
+                info.createEl('p', { text: clip.prompt, cls: 'preset-desc' });
+                if (clip.script) {
+                    info.createEl('p', {
+                        text: ui(`口播：${clip.script}`, `Script: ${clip.script}`),
+                        cls: 'preset-desc ai-workbench-clip-script'
+                    });
+                }
+            }
+        };
+
+        allButton.addEventListener('click', () => {
+            this.clips.forEach(clip => this.selected.add(clip.index));
+            render();
+            updateCount();
+        });
+        noneButton.addEventListener('click', () => {
+            this.selected.clear();
+            render();
+            updateCount();
+        });
+
+        render();
+        updateCount();
+
+        const actions = contentEl.createDiv({ cls: 'modal-button-container' });
+        const cancel = actions.createEl('button', { text: t('common.cancel') });
+        cancel.addEventListener('click', () => this.close());
+
+        const submit = actions.createEl('button', {
+            text: this.options.confirmText,
+            cls: 'mod-cta'
+        });
+        submit.addEventListener('click', () => {
+            if (this.selected.size === 0) {
+                new Notice(ui('请至少选择一个片段', 'Select at least one clip'));
+                return;
+            }
+            const indices = this.clips
+                .filter(clip => this.selected.has(clip.index))
+                .map(clip => clip.index);
+            this.close();
+            this.onConfirm(indices);
+        });
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+/**
+ * 已生成视频片段选择弹窗：勾选要合成的片段，按笔记中的先后顺序拼接。
+ */
+class VideoAssetSelectionModal extends Modal {
+    private selected: Set<string>;
+
+    constructor(
+        app: App,
+        private assets: VideoAssetRef[],
+        private options: { title: string; confirmText: string },
+        private onConfirm: (assets: VideoAssetRef[]) => void
+    ) {
+        super(app);
+        this.selected = new Set(assets.map(asset => asset.path));
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass('ai-workbench-modal');
+
+        contentEl.createEl('h2', { text: this.options.title });
+        contentEl.createEl('p', {
+            text: ui('勾选需要合成的片段，将按列表顺序拼接为一个长视频。',
+                'Check the clips to merge; they are concatenated in list order.'),
+            cls: 'setting-item-description'
+        });
+
+        const bar = contentEl.createDiv({ cls: 'preset-actions' });
+        const allButton = bar.createEl('button', { text: ui('全选', 'Select all') });
+        const noneButton = bar.createEl('button', { text: ui('全不选', 'Clear') });
+
+        const list = contentEl.createDiv({ cls: 'preset-categories' });
+        const countEl = contentEl.createDiv({ cls: 'preset-count' });
+
+        const updateCount = () => {
+            countEl.textContent = ui(`已选择 ${this.selected.size} 个`, `${this.selected.size} selected`);
+        };
+
+        const render = () => {
+            list.empty();
+            for (const asset of this.assets) {
+                const item = list.createDiv({
+                    cls: 'preset-item' + (this.selected.has(asset.path) ? ' selected' : '')
+                });
+                const checkbox = item.createEl('input', { type: 'checkbox' });
+                checkbox.checked = this.selected.has(asset.path);
+                checkbox.addEventListener('change', () => {
+                    if (checkbox.checked) {
+                        this.selected.add(asset.path);
+                    } else {
+                        this.selected.delete(asset.path);
+                    }
+                    item.toggleClass('selected', checkbox.checked);
+                    updateCount();
+                });
+
+                const info = item.createDiv({ cls: 'preset-info' });
+                info.createEl('strong', { text: `片段 ${asset.index + 1}：${asset.name}` });
+                info.createEl('p', { text: asset.path, cls: 'preset-desc' });
+            }
+        };
+
+        allButton.addEventListener('click', () => {
+            this.assets.forEach(asset => this.selected.add(asset.path));
+            render();
+            updateCount();
+        });
+        noneButton.addEventListener('click', () => {
+            this.selected.clear();
+            render();
+            updateCount();
+        });
+
+        render();
+        updateCount();
+
+        const actions = contentEl.createDiv({ cls: 'modal-button-container' });
+        const cancel = actions.createEl('button', { text: t('common.cancel') });
+        cancel.addEventListener('click', () => this.close());
+
+        const submit = actions.createEl('button', {
+            text: this.options.confirmText,
+            cls: 'mod-cta'
+        });
+        submit.addEventListener('click', () => {
+            if (this.selected.size < 2) {
+                new Notice(ui('请至少选择 2 个片段进行合成', 'Select at least two clips to merge'));
+                return;
+            }
+            const picked = this.assets.filter(asset => this.selected.has(asset.path));
+            this.close();
+            this.onConfirm(picked);
+        });
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+interface DigitalHumanSelection {
+    avatar: AvatarSource;
+    voice: VoiceSource;
+    script: string;
+}
+
+/**
+ * 数字人口播配置弹窗：选择本人形象照片、克隆声音样本，确认口播文案。
+ */
+class DigitalHumanModal extends Modal {
+    private avatarPath?: string;
+    private voicePath?: string;
+    private useDefaultAvatar: boolean;
+    private useDefaultVoice: boolean;
+    private script: string;
+
+    constructor(
+        app: App,
+        private candidates: AvatarCandidate[],
+        fallbackScript: string,
+        private defaultAvatarId: string,
+        private defaultVoiceId: string,
+        private options: { title: string; confirmText: string },
+        private onConfirm: (selection: DigitalHumanSelection) => void
+    ) {
+        super(app);
+        this.script = fallbackScript;
+        this.useDefaultAvatar = Boolean(defaultAvatarId);
+        this.useDefaultVoice = Boolean(defaultVoiceId);
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass('ai-workbench-modal');
+
+        contentEl.createEl('h2', { text: this.options.title });
+        contentEl.createEl('p', {
+            text: ui('选择本人形象照片与声音样本，确认口播文案后生成数字人口播视频。',
+                'Pick a portrait photo and voice sample, then confirm the script for the presenter video.'),
+            cls: 'setting-item-description'
+        });
+
+        const images = this.candidates.filter(candidate => candidate.kind === 'image');
+        const audios = this.candidates.filter(candidate => candidate.kind === 'audio');
+
+        this.renderRadioGroup(
+            contentEl,
+            ui('形象照片', 'Portrait photo'),
+            'avatar',
+            images,
+            this.defaultAvatarId,
+            this.useDefaultAvatar,
+            path => { this.avatarPath = path; this.useDefaultAvatar = false; },
+            () => { this.useDefaultAvatar = true; this.avatarPath = undefined; }
+        );
+
+        this.renderRadioGroup(
+            contentEl,
+            ui('声音样本', 'Voice sample'),
+            'voice',
+            audios,
+            this.defaultVoiceId,
+            this.useDefaultVoice,
+            path => { this.voicePath = path; this.useDefaultVoice = false; },
+            () => { this.useDefaultVoice = true; this.voicePath = undefined; }
+        );
+
+        const scriptLabel = contentEl.createEl('label', { text: ui('口播文案', 'Script') });
+        scriptLabel.addClass('setting-item-name');
+        const scriptInput = contentEl.createEl('textarea', { cls: 'ai-workbench-avatar-script' });
+        scriptInput.value = this.script;
+        scriptInput.rows = 8;
+        scriptInput.addEventListener('input', () => { this.script = scriptInput.value; });
+
+        const actions = contentEl.createDiv({ cls: 'modal-button-container' });
+        const cancel = actions.createEl('button', { text: t('common.cancel') });
+        cancel.addEventListener('click', () => this.close());
+
+        const submit = actions.createEl('button', {
+            text: this.options.confirmText,
+            cls: 'mod-cta'
+        });
+        submit.addEventListener('click', () => {
+            if (!this.script.trim()) {
+                new Notice(ui('口播文案不能为空', 'Script must not be empty'));
+                return;
+            }
+            if (!this.avatarPath && !this.useDefaultAvatar) {
+                new Notice(ui('请选择形象照片或使用默认形象', 'Select a portrait photo or use the default avatar'));
+                return;
+            }
+            if (!this.voicePath && !this.useDefaultVoice) {
+                new Notice(ui('请选择声音样本或使用默认音色', 'Select a voice sample or use the default voice'));
+                return;
+            }
+            const avatar: AvatarSource = this.useDefaultAvatar && this.defaultAvatarId
+                ? { kind: 'avatarId', avatarId: this.defaultAvatarId }
+                : { kind: 'photo', path: this.avatarPath };
+            const voice: VoiceSource = this.useDefaultVoice && this.defaultVoiceId
+                ? { kind: 'voiceId', voiceId: this.defaultVoiceId }
+                : { kind: 'sample', path: this.voicePath };
+            this.close();
+            this.onConfirm({ avatar, voice, script: this.script.trim() });
+        });
+    }
+
+    private renderRadioGroup(
+        container: HTMLElement,
+        label: string,
+        group: string,
+        items: AvatarCandidate[],
+        defaultId: string,
+        useDefault: boolean,
+        onPickPath: (path: string) => void,
+        onPickDefault: () => void
+    ): void {
+        container.createEl('div', { text: label, cls: 'setting-item-name' });
+        const list = container.createDiv({ cls: 'preset-categories' });
+
+        if (defaultId) {
+            const item = list.createDiv({ cls: 'preset-item' + (useDefault ? ' selected' : '') });
+            const radio = item.createEl('input', { type: 'radio', attr: { name: group } });
+            radio.checked = useDefault;
+            radio.addEventListener('change', () => { onPickDefault(); markSelected(); });
+            const info = item.createDiv({ cls: 'preset-info' });
+            info.createEl('strong', { text: ui('使用默认形象/音色 ID', 'Use default ID') });
+            info.createEl('p', { text: defaultId, cls: 'preset-desc' });
+        }
+
+        for (const candidate of items) {
+            const selected = !useDefault && this.pathMatches(group, candidate.path);
+            const item = list.createDiv({ cls: 'preset-item' + (selected ? ' selected' : '') });
+            const radio = item.createEl('input', { type: 'radio', attr: { name: group } });
+            radio.checked = selected;
+            radio.addEventListener('change', () => { onPickPath(candidate.path); markSelected(); });
+            const info = item.createDiv({ cls: 'preset-info' });
+            info.createEl('strong', { text: candidate.name });
+            info.createEl('p', { text: candidate.path, cls: 'preset-desc' });
+        }
+
+        if (items.length === 0 && !defaultId) {
+            list.createEl('p', {
+                text: ui('素材目录中暂无此类文件', 'No file of this kind in the asset folder'),
+                cls: 'preset-desc'
+            });
+        }
+
+        const markSelected = () => {
+            list.querySelectorAll('.preset-item').forEach(el => el.removeClass('selected'));
+            const checked = list.querySelector<HTMLInputElement>('input:checked');
+            checked?.closest('.preset-item')?.addClass('selected');
+        };
+    }
+
+    private pathMatches(group: string, path: string): boolean {
+        return group === 'avatar' ? this.avatarPath === path : this.voicePath === path;
+    }
+
+    onClose() {
+        this.contentEl.empty();
     }
 }
 
@@ -1654,6 +2784,7 @@ class ShortVideoPromptModal extends Modal {
     constructor(
         app: App,
         private prompt: string,
+        private voiceover: boolean,
         private onConfirm: (prompt: string) => Promise<void>
     ) {
         super(app);
@@ -1663,36 +2794,383 @@ class ShortVideoPromptModal extends Modal {
         const { contentEl } = this;
         contentEl.empty();
         contentEl.addClass('ai-workbench-modal');
-        contentEl.createEl('h2', { text: '确认短视频提示词' });
+        contentEl.createEl('h2', {
+            text: this.voiceover
+                ? ui('编辑口播视频提示词', 'Edit voiceover video prompt')
+                : ui('编辑短视频提示词', 'Edit video prompt')
+        });
         contentEl.createEl('p', {
-            text: '先检查并编辑提示词，确认后才会调用视频模型。',
+            text: this.voiceover
+                ? ui('每个分镜请保留【画面】与【口播】；口播文案需与文章全文对应。确认后写入笔记。',
+                    'Keep 【画面】 and 【口播】 for each shot; the script must match the article. Confirm to write to the note.')
+                : ui('确认后将提示词写入发起操作的笔记。', 'Confirm to write the prompt to the original note.'),
             cls: 'setting-item-description'
         });
 
         const textarea = contentEl.createEl('textarea');
         textarea.value = this.prompt;
         textarea.rows = 14;
+        textarea.setAttribute('aria-label', ui('短视频提示词', 'Video prompt'));
         textarea.style.width = '100%';
         textarea.style.minHeight = '260px';
 
         const actions = contentEl.createDiv({ cls: 'modal-button-container' });
-        const cancel = actions.createEl('button', { text: '关闭' });
+        const cancel = actions.createEl('button', { text: t('common.cancel') });
         cancel.addEventListener('click', () => this.close());
 
         const submit = actions.createEl('button', {
-            text: '生成视频',
+            text: ui('写入笔记', 'Write to note'),
             cls: 'mod-cta'
         });
         submit.addEventListener('click', async () => {
             const value = textarea.value.trim();
             if (!value) {
-                new Notice('视频提示词不能为空');
+                new Notice(ui('视频提示词不能为空', 'The video prompt is empty.'));
                 return;
             }
             submit.disabled = true;
             this.close();
             await this.onConfirm(value);
         });
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+/** 生成提示词前选择视频类型：口播视频（带对应口播文案）或纯画面视频（BGM）。 */
+class VoiceoverModeModal extends Modal {
+    private voiceover = true;
+
+    constructor(
+        app: App,
+        private onConfirm: (voiceover: boolean) => Promise<void>
+    ) {
+        super(app);
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass('ai-workbench-modal');
+        contentEl.createEl('h2', { text: ui('选择视频类型', 'Select video type') });
+        contentEl.createEl('p', {
+            text: ui('口播视频需要为每个分镜配与文章对应的口播文案；纯画面视频以配乐和 BGM 为主，不需要口播。',
+                'A voiceover video pairs each shot with a matching script; a picture-only video uses music and BGM without narration.'),
+            cls: 'setting-item-description'
+        });
+
+        const options = [
+            {
+                value: true,
+                title: ui('口播视频', 'Voiceover video'),
+                desc: ui('每段画面配对应的口播文案，承接全文逻辑', 'Each shot has a matching narration following the article')
+            },
+            {
+                value: false,
+                title: ui('纯画面视频（BGM）', 'Picture-only video (BGM)'),
+                desc: ui('只有画面与配乐，不生成口播文案', 'Visuals and music only, no narration')
+            }
+        ];
+
+        const list = contentEl.createDiv({ cls: 'preset-categories' });
+        const items: HTMLElement[] = [];
+        for (const option of options) {
+            const item = list.createDiv({ cls: 'preset-item' });
+            const radio = item.createEl('input', { type: 'radio', attr: { name: 'video-type' } });
+            radio.checked = this.voiceover === option.value;
+            radio.addEventListener('change', () => {
+                this.voiceover = option.value;
+                items.forEach(el => el.removeClass('selected'));
+                item.addClass('selected');
+            });
+            const info = item.createDiv({ cls: 'preset-info' });
+            info.createEl('strong', { text: option.title });
+            info.createEl('p', { text: option.desc, cls: 'preset-desc' });
+            items.push(item);
+        }
+        items[0]?.addClass('selected');
+
+        const actions = contentEl.createDiv({ cls: 'modal-button-container' });
+        const cancel = actions.createEl('button', { text: t('common.cancel') });
+        cancel.addEventListener('click', () => this.close());
+
+        const submit = actions.createEl('button', {
+            text: ui('下一步', 'Next'),
+            cls: 'mod-cta'
+        });
+        submit.addEventListener('click', async () => {
+            submit.disabled = true;
+            this.close();
+            await this.onConfirm(this.voiceover);
+        });
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+type AvatarSelection =
+    | { mode: 'none' }
+    | { mode: 'photo'; path: string }
+    | { mode: 'avatarId'; id: string };
+
+type VoiceSelection =
+    | { mode: 'none' }
+    | { mode: 'sample'; path: string }
+    | { mode: 'voiceId'; id: string };
+
+/**
+ * 视频片段生成弹窗：选择绑定的人物形象与音色（跨片段保持一致），勾选要生成的片段。
+ * 形象 / 音色可从笔记素材选取、使用默认 ID，或从本地上传写入素材目录。
+ */
+class ClipCharacterModal extends Modal {
+    private selected: Set<number>;
+    private avatarCandidates: AvatarCandidate[];
+    private voiceCandidates: AvatarCandidate[];
+    private avatarSelection: AvatarSelection;
+    private voiceSelection: VoiceSelection;
+
+    constructor(
+        app: App,
+        private clips: VideoClip[],
+        avatarCandidates: AvatarCandidate[],
+        voiceCandidates: AvatarCandidate[],
+        private defaultAvatarId: string,
+        private defaultVoiceId: string,
+        private options: { title: string; confirmText: string },
+        private uploads: {
+            uploadAvatar: (file: { name: string; data: ArrayBuffer }) => Promise<AvatarCandidate>;
+            uploadVoice: (file: { name: string; data: ArrayBuffer }) => Promise<AvatarCandidate>;
+        },
+        private onConfirm: (indices: number[], binding: ClipCharacterBinding) => Promise<void>
+    ) {
+        super(app);
+        this.selected = new Set(clips.map(clip => clip.index));
+        this.avatarCandidates = [...avatarCandidates];
+        this.voiceCandidates = [...voiceCandidates];
+        this.avatarSelection = defaultAvatarId
+            ? { mode: 'avatarId', id: defaultAvatarId }
+            : { mode: 'none' };
+        this.voiceSelection = defaultVoiceId
+            ? { mode: 'voiceId', id: defaultVoiceId }
+            : { mode: 'none' };
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass('ai-workbench-modal');
+
+        contentEl.createEl('h2', { text: this.options.title });
+        contentEl.createEl('p', {
+            text: ui('绑定的形象与音色会应用到本次所有片段，保证跨片段人物与声音一致。',
+                'The chosen avatar and voice apply to every clip so the person and voice stay consistent.'),
+            cls: 'setting-item-description'
+        });
+
+        this.renderCharacterSection(
+            contentEl,
+            ui('人物形象', 'Avatar'),
+            'avatar',
+            this.avatarCandidates,
+            this.defaultAvatarId,
+            'image',
+            'image/*'
+        );
+
+        this.renderCharacterSection(
+            contentEl,
+            ui('声音音色', 'Voice'),
+            'voice',
+            this.voiceCandidates,
+            this.defaultVoiceId,
+            'audio',
+            'audio/*'
+        );
+
+        const bar = contentEl.createDiv({ cls: 'preset-actions' });
+        const allButton = bar.createEl('button', { text: ui('全选', 'Select all') });
+        const noneButton = bar.createEl('button', { text: ui('全不选', 'Clear') });
+        const countEl = contentEl.createDiv({ cls: 'preset-count' });
+
+        const list = contentEl.createDiv({ cls: 'preset-categories' });
+        const updateCount = () => {
+            countEl.textContent = ui(`已选择 ${this.selected.size} 个片段`, `${this.selected.size} clip(s) selected`);
+        };
+
+        const renderClips = () => {
+            list.empty();
+            for (const clip of this.clips) {
+                const item = list.createDiv({
+                    cls: 'preset-item' + (this.selected.has(clip.index) ? ' selected' : '')
+                });
+                const checkbox = item.createEl('input', { type: 'checkbox' });
+                checkbox.checked = this.selected.has(clip.index);
+                checkbox.addEventListener('change', () => {
+                    if (checkbox.checked) this.selected.add(clip.index);
+                    else this.selected.delete(clip.index);
+                    item.toggleClass('selected', checkbox.checked);
+                    updateCount();
+                });
+                const info = item.createDiv({ cls: 'preset-info' });
+                info.createEl('strong', { text: `片段 ${clip.index + 1}：${clip.title}` });
+                info.createEl('p', { text: clip.prompt, cls: 'preset-desc' });
+                if (clip.script) {
+                    info.createEl('p', {
+                        text: ui(`口播：${clip.script}`, `Script: ${clip.script}`),
+                        cls: 'preset-desc ai-workbench-clip-script'
+                    });
+                }
+            }
+        };
+
+        allButton.addEventListener('click', () => {
+            this.clips.forEach(clip => this.selected.add(clip.index));
+            renderClips();
+            updateCount();
+        });
+        noneButton.addEventListener('click', () => {
+            this.selected.clear();
+            renderClips();
+            updateCount();
+        });
+
+        renderClips();
+        updateCount();
+
+        const actions = contentEl.createDiv({ cls: 'modal-button-container' });
+        const cancel = actions.createEl('button', { text: t('common.cancel') });
+        cancel.addEventListener('click', () => this.close());
+
+        const submit = actions.createEl('button', {
+            text: this.options.confirmText,
+            cls: 'mod-cta'
+        });
+        submit.addEventListener('click', async () => {
+            if (this.selected.size === 0) {
+                new Notice(ui('请至少选择一个片段', 'Select at least one clip'));
+                return;
+            }
+            const binding: ClipCharacterBinding = {};
+            if (this.avatarSelection.mode === 'photo') {
+                binding.avatar = { kind: 'photo', path: this.avatarSelection.path };
+            } else if (this.avatarSelection.mode === 'avatarId') {
+                binding.avatar = { kind: 'avatarId', avatarId: this.avatarSelection.id };
+            }
+            if (this.voiceSelection.mode === 'sample') {
+                binding.voice = { kind: 'sample', path: this.voiceSelection.path };
+            } else if (this.voiceSelection.mode === 'voiceId') {
+                binding.voice = { kind: 'voiceId', voiceId: this.voiceSelection.id };
+            }
+            const indices = this.clips
+                .filter(clip => this.selected.has(clip.index))
+                .map(clip => clip.index);
+            submit.disabled = true;
+            this.close();
+            await this.onConfirm(indices, binding);
+        });
+    }
+
+    private renderCharacterSection(
+        container: HTMLElement,
+        label: string,
+        group: string,
+        candidates: AvatarCandidate[],
+        defaultId: string,
+        kind: 'image' | 'audio',
+        accept: string
+    ): void {
+        const section = container.createDiv({ cls: 'ai-workbench-character-section' });
+        const head = section.createDiv({ cls: 'setting-item-name' });
+        head.setText(label);
+
+        const uploadInput = section.createEl('input', {
+            type: 'file',
+            attr: { accept, hidden: true }
+        });
+        const uploadButton = section.createEl('button', {
+            text: kind === 'image' ? ui('上传形象照片', 'Upload photo') : ui('上传声音样本', 'Upload sample')
+        });
+        uploadButton.addEventListener('click', () => uploadInput.click());
+        uploadInput.addEventListener('change', async () => {
+            const file = uploadInput.files?.[0];
+            if (!file) return;
+            try {
+                const data = await file.arrayBuffer();
+                const candidate = kind === 'image'
+                    ? await this.uploads.uploadAvatar({ name: file.name, data })
+                    : await this.uploads.uploadVoice({ name: file.name, data });
+                if (kind === 'image') {
+                    this.avatarCandidates.push(candidate);
+                    this.avatarSelection = { mode: 'photo', path: candidate.path };
+                } else {
+                    this.voiceCandidates.push(candidate);
+                    this.voiceSelection = { mode: 'sample', path: candidate.path };
+                }
+                paint();
+            } catch (error) {
+                new Notice(error instanceof Error ? error.message : ui('上传失败', 'Upload failed'));
+            } finally {
+                uploadInput.value = '';
+            }
+        });
+
+        const list = section.createDiv({ cls: 'preset-categories' });
+
+        const paint = () => {
+            list.empty();
+            const current: AvatarSelection | VoiceSelection =
+                kind === 'image' ? this.avatarSelection : this.voiceSelection;
+
+            const noneChecked = current.mode === 'none';
+            const noneItem = list.createDiv({ cls: 'preset-item' + (noneChecked ? ' selected' : '') });
+            const noneRadio = noneItem.createEl('input', { type: 'radio', attr: { name: group } });
+            noneRadio.checked = noneChecked;
+            noneRadio.addEventListener('change', () => {
+                if (kind === 'image') this.avatarSelection = { mode: 'none' };
+                else this.voiceSelection = { mode: 'none' };
+                paint();
+            });
+            const noneInfo = noneItem.createDiv({ cls: 'preset-info' });
+            noneInfo.createEl('strong', { text: ui('不使用', 'None') });
+            noneInfo.createEl('p', { text: ui('本段不绑定形象 / 音色', 'No avatar / voice bound for these clips'), cls: 'preset-desc' });
+
+            if (defaultId) {
+                const idChecked = current.mode === 'avatarId' || current.mode === 'voiceId';
+                const idItem = list.createDiv({ cls: 'preset-item' + (idChecked ? ' selected' : '') });
+                const idRadio = idItem.createEl('input', { type: 'radio', attr: { name: group } });
+                idRadio.checked = idChecked;
+                idRadio.addEventListener('change', () => {
+                    if (kind === 'image') this.avatarSelection = { mode: 'avatarId', id: defaultId };
+                    else this.voiceSelection = { mode: 'voiceId', id: defaultId };
+                    paint();
+                });
+                const idInfo = idItem.createDiv({ cls: 'preset-info' });
+                idInfo.createEl('strong', { text: ui('使用默认 ID', 'Use default ID') });
+                idInfo.createEl('p', { text: defaultId, cls: 'preset-desc' });
+            }
+
+            for (const candidate of candidates) {
+                const pathChecked = current.mode === 'photo' && current.path === candidate.path
+                    || current.mode === 'sample' && current.path === candidate.path;
+                const item = list.createDiv({ cls: 'preset-item' + (pathChecked ? ' selected' : '') });
+                const radio = item.createEl('input', { type: 'radio', attr: { name: group } });
+                radio.checked = pathChecked;
+                radio.addEventListener('change', () => {
+                    if (kind === 'image') this.avatarSelection = { mode: 'photo', path: candidate.path };
+                    else this.voiceSelection = { mode: 'sample', path: candidate.path };
+                    paint();
+                });
+                const info = item.createDiv({ cls: 'preset-info' });
+                info.createEl('strong', { text: candidate.name });
+                info.createEl('p', { text: candidate.path, cls: 'preset-desc' });
+            }
+        };
+
+        paint();
     }
 
     onClose() {
@@ -1943,5 +3421,159 @@ class StatisticsModal extends Modal {
     onClose() {
         const { contentEl } = this;
         contentEl.empty();
+    }
+}
+
+class BuiltinPromptModal extends Modal {
+    private onSave: (override: { name?: string; prompt?: string; outputMode?: string }) => void;
+    private name: string;
+    private prompt: string;
+    private outputMode: string;
+    private title: string;
+
+    constructor(app: App, title: string, initial: BuiltinActionOverride, onSave: (override: { name?: string; prompt?: string; outputMode?: string }) => void) {
+        super(app);
+        this.title = title;
+        this.name = initial.name ?? '';
+        this.prompt = initial.prompt ?? '';
+        this.outputMode = initial.outputMode ?? '';
+        this.onSave = onSave;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass('ai-workbench-modal');
+
+        contentEl.createEl('h3', { text: this.title });
+
+        new Setting(contentEl)
+            .setName(ui('动作名称', 'Action name'))
+            .setDesc(ui('留空则使用内置默认名称。', 'Leave empty to keep the built-in name.'))
+            .addText(text => text
+                .setPlaceholder(ui('例如：深度总结', 'e.g. Deep summary'))
+                .setValue(this.name)
+                .onChange(value => { this.name = value; }));
+
+        new Setting(contentEl)
+            .setName(ui('提示词', 'Prompt'))
+            .setDesc(ui('覆写该动作的 AI 指令；留空则恢复内置默认。', 'Override the AI instruction; leave empty to restore the built-in default.'))
+            .addTextArea(text => text
+                .setValue(this.prompt)
+                .onChange(value => { this.prompt = value; }));
+
+        new Setting(contentEl)
+            .setName(ui('输出方式', 'Output mode'))
+            .addDropdown(dropdown => {
+                dropdown.addOption('', ui('跟随动作默认', 'Action default'));
+                dropdown.addOption('append', ui('追加到笔记末尾', 'Append'));
+                dropdown.addOption('prepend', ui('插入到笔记开头', 'Prepend'));
+                dropdown.addOption('newFile', ui('新建笔记保存', 'New file'));
+                dropdown.addOption('replace', ui('替换正文', 'Replace'));
+                dropdown.addOption('selection', ui('替换选区', 'Selection'));
+                dropdown.setValue(this.outputMode);
+                dropdown.onChange(value => { this.outputMode = value; });
+            });
+
+        const buttonRow = contentEl.createDiv({ cls: 'ai-workbench-modal-actions' });
+        const cancel = buttonRow.createEl('button', { text: ui('取消', 'Cancel') });
+        cancel.onclick = () => this.close();
+        const save = buttonRow.createEl('button', { cls: 'mod-cta', text: ui('保存', 'Save') });
+        save.onclick = () => {
+            this.onSave({ name: this.name, prompt: this.prompt, outputMode: this.outputMode });
+            this.close();
+        };
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+class RenameSessionModal extends Modal {
+    private title: string;
+    private onSave: (title: string) => void;
+
+    constructor(app: App, initial: string, onSave: (title: string) => void) {
+        super(app);
+        this.title = initial;
+        this.onSave = onSave;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass('ai-workbench-modal');
+        contentEl.createEl('h3', { text: ui('重命名会话', 'Rename conversation') });
+        new Setting(contentEl)
+            .setName(ui('名称', 'Name'))
+            .addText(text => text
+                .setPlaceholder(ui('会话名称', 'Conversation name'))
+                .setValue(this.title)
+                .onChange(value => { this.title = value; }));
+        const buttonRow = contentEl.createDiv({ cls: 'ai-workbench-modal-actions' });
+        const cancel = buttonRow.createEl('button', { text: ui('取消', 'Cancel') });
+        cancel.onclick = () => this.close();
+        const save = buttonRow.createEl('button', { cls: 'mod-cta', text: ui('保存', 'Save') });
+        save.onclick = () => { this.onSave(this.title); this.close(); };
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+interface BuiltinManageOptions {
+    builtIn: Array<[ActionType, string, string]>;
+    overrides: Record<string, BuiltinActionOverride>;
+    hidden: string[];
+    onEdit: (type: ActionType, next: { name?: string; prompt?: string; outputMode?: string }) => void;
+    onToggleHidden: (type: ActionType) => void;
+}
+
+class BuiltinActionsManageModal extends Modal {
+    private options: BuiltinManageOptions;
+
+    constructor(app: App, options: BuiltinManageOptions) {
+        super(app);
+        this.options = options;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass('ai-workbench-modal');
+        contentEl.createEl('h3', { text: ui('管理动作', 'Manage actions') });
+        this.renderList();
+    }
+
+    private renderList(): void {
+        const { contentEl } = this;
+        contentEl.empty();
+        for (const [type, zh, en] of this.options.builtIn) {
+            const override = this.options.overrides[type];
+            const row = contentEl.createDiv({ cls: 'ai-workbench-custom-prompt-item' });
+            const info = row.createDiv({ cls: 'prompt-info' });
+            info.createEl('strong', { text: override?.name?.trim() || ui(zh, en) });
+            const actions = row.createDiv({ cls: 'prompt-actions' });
+
+            const editBtn = actions.createEl('button', { text: t('common.edit') });
+            editBtn.onclick = () => {
+                new BuiltinPromptModal(this.app, ui(zh, en), override ?? {}, (next) => {
+                    this.options.onEdit(type, next);
+                }).open();
+            };
+
+            const hidden = this.options.hidden.includes(type);
+            const toggleBtn = actions.createEl('button', {
+                cls: hidden ? '' : 'mod-warning',
+                text: hidden ? ui('恢复', 'Restore') : ui('移除', 'Remove')
+            });
+            toggleBtn.onclick = () => {
+                this.options.onToggleHidden(type);
+                this.renderList();
+            };
+        }
+    }
+
+    onClose() {
+        this.contentEl.empty();
     }
 }

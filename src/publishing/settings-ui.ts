@@ -1,3 +1,4 @@
+import { configHelp } from '../ui/config-help';
 import { App, Modal, Notice, Setting } from 'obsidian';
 import type AIWorkbenchPlugin from '../../main';
 import {
@@ -156,6 +157,7 @@ class PlatformConfigModal extends Modal {
 
     onClose(): void {
         this.contentEl.empty();
+        configHelp(this.contentEl, '填写平台应用凭据或 Webhook 地址及鉴权。保存并启用后，在发布页选择该平台。测试连接用于检查接入配置。', 'Enter platform credentials or a webhook URL and authentication. Save and enable, then select the platform in Publish. Test connection checks access.');
     }
 
     private render(): void {

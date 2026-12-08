@@ -10,13 +10,19 @@ import {
     DEFAULT_VIDEO_SETTINGS,
     VideoGenerationSettings
 } from '../video-generation/types';
+import {
+    DEFAULT_AVATAR_SETTINGS,
+    AvatarGenerationSettings
+} from '../digital-human/types';
 import { DEFAULT_PUBLISHING_SETTINGS } from '../publishing/defaults';
 import { PublishingSettings } from '../publishing/types';
 import { DEFAULT_XIAOHONGSHU_FORMATTING_RULES } from '../xiaohongshu/formatting';
+import type { ModelProfile, ModelKind, ModelProtocol } from '../services/model-profiles';
 
 // ============ Settings ============
 
 export interface ApiSettings {
+    protocol?: ModelProtocol;
     endpoint: string;
     apiKey: string;
     model: string;
@@ -39,6 +45,64 @@ export interface BackupSettings {
 
 export interface ClaudianSettings {
     showButton: boolean;
+}
+
+// AI 对话面板
+export interface ChatMessage {
+    role: 'user' | 'bot';
+    text: string;
+    timestamp: number;
+    error?: boolean;
+}
+
+export interface ChatSession {
+    id: string;
+    title: string;
+    createdAt: number;
+    updatedAt: number;
+    messages: ChatMessage[];
+}
+
+export function createChatSession(title: string, messages: ChatMessage[] = []): ChatSession {
+    const now = Date.now();
+    return {
+        id: 'sess_' + now.toString(36) + '_' + Math.random().toString(36).slice(2, 8),
+        title,
+        createdAt: now,
+        updatedAt: now,
+        messages: messages.slice(-100)
+    };
+}
+
+export function migrateChatSettings(saved?: Partial<ChatSettings>): ChatSettings {
+    let sessions = Array.isArray(saved?.sessions)
+        ? saved.sessions.filter(s => s && typeof s.id === 'string')
+        : [];
+    if (sessions.length === 0) {
+        const legacy = Array.isArray(saved?.history) ? saved.history : [];
+        sessions = [createChatSession('', legacy)];
+    }
+    const activeSessionId = sessions.some(s => s.id === saved?.activeSessionId)
+        ? saved!.activeSessionId!
+        : sessions[0].id;
+    return {
+        backend: saved?.backend || 'model',
+        attachNote: saved?.attachNote ?? true,
+        attachSelection: saved?.attachSelection ?? false,
+        sessions,
+        activeSessionId
+    };
+}
+
+export interface ChatSettings {
+    /** 所选后端：model（当前文本模型）/ claudian */
+    backend: string;
+    attachNote: boolean;
+    attachSelection: boolean;
+    sessions: ChatSession[];
+    activeSessionId: string;
+    /** @deprecated 旧版单会话历史，仅用于迁移，不再写入 */
+    history?: ChatMessage[];
 }
 
 // Custom Prompt Template
@@ -137,6 +201,11 @@ export interface WorkbenchSettings {
     api: ApiSettings;
     images: ImageGenerationSettings;
     videos: VideoGenerationSettings;
+    avatars: AvatarGenerationSettings;
+    /** 已保存的模型接入档案（通用 / 生图 / 视频） */
+    profiles: ModelProfile[];
+    /** 每一类默认档案 ID。空值表示该类型未启用。 */
+    activeProfile: Record<ModelKind, string>;
     output: OutputSettings;
     backup: BackupSettings;
     claudian: ClaudianSettings;
@@ -147,6 +216,24 @@ export interface WorkbenchSettings {
     publishing: PublishingSettings;
     xiaohongshuFormatting: XiaohongshuFormattingSettings;
     i18n: I18nSettings;
+    chat: ChatSettings;
+    /** 侧栏中被用户隐藏的分组 ID */
+    hiddenCategories: string[];
+    /** 分组卡片的用户自定义顺序（分组 ID） */
+    categoryOrder: string[];
+    /** 笔记处理内置动作的用户自定义顺序（动作类型） */
+    builtInOrder: string[];
+    /** 被用户隐藏的笔记处理内置动作类型 */
+    hiddenBuiltinActions: string[];
+    /** 内置动作覆写：动作类型 → 自定义名称/提示词/输出方式，未覆写时用内置默认 */
+    builtinActionOverrides: Record<string, BuiltinActionOverride>;
+}
+
+/** 单个内置动作的用户覆写项 */
+export interface BuiltinActionOverride {
+    name?: string;
+    prompt?: string;
+    outputMode?: 'append' | 'prepend' | 'newFile' | 'replace' | 'selection';
 }
 
 // ============ AI Response ============
@@ -155,6 +242,10 @@ export interface AIResponse {
     success: boolean;
     content?: string;
     error?: string;
+    /** 内部诊断摘要（原始返回截断），仅用于排查，不参与安全错误判定 */
+    detail?: string;
+    /** 流式请求被用户主动中止（非错误） */
+    aborted?: boolean;
     tokensUsed?: {
         prompt: number;
         completion: number;
@@ -234,6 +325,9 @@ export const DEFAULT_SETTINGS: WorkbenchSettings = {
     },
     images: { ...DEFAULT_IMAGE_SETTINGS },
     videos: { ...DEFAULT_VIDEO_SETTINGS },
+    avatars: { ...DEFAULT_AVATAR_SETTINGS },
+    profiles: [],
+    activeProfile: { chat: '', image: '', video: '' },
     output: {
         summaryPosition: 'append',
         language: 'auto',
@@ -275,13 +369,24 @@ export const DEFAULT_SETTINGS: WorkbenchSettings = {
     },
     i18n: {
         language: 'auto'
-    }
+    },
+    chat: {
+        backend: 'model',
+        attachNote: true,
+        attachSelection: false,
+        sessions: [],
+        activeSessionId: ''
+    },
+    hiddenCategories: [],
+    categoryOrder: [],
+    builtInOrder: [],
+    hiddenBuiltinActions: [],
+    builtinActionOverrides: {}
 };
 
 // ============ Built-in Prompts ============
 
-export const BUILTIN_PROMPTS: Record<string, string> = {
-    summarize: `请为以下笔记内容生成一个简洁的总结。
+export const BUILTIN_PROMPTS: Record<string, string> = {    summarize: `请为以下笔记内容生成一个简洁的总结。
 
 要求：
 1. 使用无序列表格式，每个要点一行
@@ -369,3 +474,17 @@ mindmap
 
 根据用户的需求进行处理，保持格式和结构。`
 };
+
+/**
+ * Resolve the effective built-in action prompt: user override wins,
+ * otherwise fall back to the built-in default.
+ */
+export function resolveBuiltinPrompt(
+    actionType: string,
+    overrides: Record<string, BuiltinActionOverride> | undefined,
+    builtin: Record<string, string>
+): string {
+    const override = overrides?.[actionType]?.prompt;
+    if (override) return override;
+    return builtin[actionType] || builtin.summarize;
+}

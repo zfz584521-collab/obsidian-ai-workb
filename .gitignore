@@ -60,7 +60,10 @@ release/*
 # Temporary files
 *.tmp
 *.temp
-.cache/
+*.bak
+*.bak2-*
+*.bak-*
+*.cache/
 .worktrees/
 
 # Test coverage

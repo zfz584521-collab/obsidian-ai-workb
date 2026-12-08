@@ -6,7 +6,7 @@ import { App, TFile, Notice, MarkdownView } from 'obsidian';
 import { AIService } from '../services/ai';
 import { BackupService } from '../services/backup';
 import { FileService } from '../services/file';
-import { ActionType, ActionContext, ActionResult, WorkbenchSettings, BUILTIN_PROMPTS, CustomPrompt } from '../types';
+import { ActionType, ActionContext, ActionResult, WorkbenchSettings, BUILTIN_PROMPTS, CustomPrompt, resolveBuiltinPrompt } from '../types';
 import { MAX_SELECTION_OFFSET } from '../constants';
 
 export interface ExecuteOptions {
@@ -63,7 +63,8 @@ export class ActionHandler {
             }
 
             // Determine output mode
-            const outputMode = customPrompt?.outputMode || this.getDefaultOutputMode(actionType, context.isSelection);
+            const overrideOutput = this.settings.builtinActionOverrides?.[actionType]?.outputMode;
+            const outputMode = customPrompt?.outputMode || overrideOutput || this.getDefaultOutputMode(actionType, context.isSelection);
 
             // If preview only, return without writing
             if (options.previewOnly) {
@@ -113,7 +114,8 @@ export class ActionHandler {
 
         try {
             const file = this.getTargetFile(context.notePath);
-            const outputMode = customPrompt?.outputMode || this.getDefaultOutputMode(actionType, context.isSelection);
+            const overrideOutput = this.settings.builtinActionOverrides?.[actionType]?.outputMode;
+            const outputMode = customPrompt?.outputMode || overrideOutput || this.getDefaultOutputMode(actionType, context.isSelection);
             const outputPath = await this.handleOutput(outputMode, file, output, actionType, context, customPrompt);
 
             return {
@@ -238,7 +240,7 @@ export class ActionHandler {
         if (actionType === 'custom' && customPrompt) {
             return customPrompt.prompt;
         }
-        return BUILTIN_PROMPTS[actionType] || BUILTIN_PROMPTS.summarize;
+        return resolveBuiltinPrompt(actionType, this.settings.builtinActionOverrides, BUILTIN_PROMPTS);
     }
 
     private getDefaultOutputMode(actionType: ActionType, isSelection: boolean): 'append' | 'prepend' | 'newFile' | 'replace' | 'selection' {

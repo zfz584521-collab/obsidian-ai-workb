@@ -4,6 +4,7 @@ import {
     VideoGenerationSettings,
     VideoProvider
 } from './types';
+import { apiRoute, requestHeaders } from '../services/model-http';
 
 const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set([
@@ -70,7 +71,7 @@ function extensionFromMime(mimeType: string): GeneratedVideo['extension'] {
     return 'mp4';
 }
 
-function normalizeVideo(bytes: Uint8Array, declaredMime?: string): GeneratedVideo {
+export function normalizeVideo(bytes: Uint8Array, declaredMime?: string): GeneratedVideo {
     if (bytes.length === 0 || bytes.length > MAX_VIDEO_BYTES) {
         throw new VideoProviderError('视频数据大小无效', false);
     }
@@ -121,7 +122,7 @@ function resolveGenerationUrl(endpoint: URL): string {
     if (/\/(?:videos\/generations|contents\/generations\/tasks)$/i.test(endpoint.pathname)) {
         return url;
     }
-    return `${url}/videos/generations`;
+    return apiRoute(url, '/videos/generations');
 }
 
 function retryDelay(attempt: number): number {
@@ -133,7 +134,8 @@ export class OpenAICompatibleVideoProvider implements VideoProvider {
         private settings: VideoGenerationSettings,
         private fetchFn: typeof fetch = fetch,
         private sleep: (ms: number) => Promise<void> =
-            ms => new Promise(resolve => setTimeout(resolve, ms))
+            ms => new Promise(resolve => setTimeout(resolve, ms)),
+        private onProgress?: (stage: 'waiting' | 'downloading') => void
     ) {}
 
     async generate(request: VideoGenerationRequest): Promise<GeneratedVideo> {
@@ -169,15 +171,15 @@ export class OpenAICompatibleVideoProvider implements VideoProvider {
             try {
                 const response = await this.fetchFn(generationUrl, {
                     method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Authorization': `Bearer ${this.settings.apiKey}`
-                    },
+                    headers: requestHeaders(this.settings),
                     body: JSON.stringify({
                         model: this.settings.model,
                         prompt: request.prompt,
                         size: request.size,
                         duration: request.duration,
+                        ...(request.script ? { script: request.script } : {}),
+                        ...(request.avatar ? { avatar: request.avatar } : {}),
+                        ...(request.voice ? { voice: request.voice } : {}),
                         response_format: 'b64_json'
                     }),
                     signal
@@ -206,13 +208,16 @@ export class OpenAICompatibleVideoProvider implements VideoProvider {
             throw new VideoProviderError('视频 API 返回格式无效', false);
         }
         const taskId = result.taskId;
+        const pollUrl = new URL(generationUrl);
+        pollUrl.pathname = pollUrl.pathname.replace(/\/$/, '') + '/' + encodeURIComponent(taskId);
+        this.onProgress?.('waiting');
 
         for (let attempt = 0; attempt < this.settings.maxPollAttempts; attempt++) {
             if (attempt > 0) await this.sleep(this.settings.pollInterval * 1000);
             const response = await this.fetchFn(
-                `${generationUrl}/${encodeURIComponent(taskId)}`,
+                pollUrl.toString(),
                 {
-                    headers: { 'Authorization': `Bearer ${this.settings.apiKey}` },
+                    headers: requestHeaders(this.settings),
                     signal
                 }
             );
@@ -238,6 +243,7 @@ export class OpenAICompatibleVideoProvider implements VideoProvider {
     }
 
     private async downloadVideo(urlValue: string, signal: AbortSignal): Promise<GeneratedVideo> {
+        this.onProgress?.('downloading');
         const url = validateUrl(urlValue);
         const response = await this.fetchFn(url.toString(), { signal });
         if (!response.ok) throw requestError(response.status);

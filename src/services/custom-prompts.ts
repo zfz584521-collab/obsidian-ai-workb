@@ -88,6 +88,22 @@ export class CustomPromptsService implements ICustomPromptsService {
     }
 
     /**
+     * Reorder prompts belonging to one category according to the given id order,
+     * leaving prompts in other categories in their original relative order.
+     */
+    reorderCategory(categoryId: string, orderedIds: string[]): void {
+        const prompts = this.settings.prompts;
+        const belongs = (p: CustomPrompt) => (p.category || 'uncategorized') === categoryId;
+        const inCategory = prompts.filter(belongs);
+        const rest = prompts.filter(p => !belongs(p));
+        const ordered = orderedIds
+            .map(id => inCategory.find(p => p.id === id))
+            .filter((p): p is CustomPrompt => Boolean(p));
+        const missing = inCategory.filter(p => !orderedIds.includes(p.id));
+        this.settings.prompts = [...rest, ...ordered, ...missing];
+    }
+
+    /**
      * Generate a unique ID
      */
     private generateId(): string {

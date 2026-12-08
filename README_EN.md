@@ -82,23 +82,20 @@ npm run build
 
 ## ⚙️ Configuration
 
-### API Configuration
+### Model settings
 
-The plugin supports OpenAI-compatible APIs:
+1. Open Obsidian Settings → Community plugins → AI Workbench → Models.
+2. Choose Text, Image, or Video models and select **Add model**. Search by provider or model name. The preset fills in the API URL, model ID, and applicable generation settings. Enter an API key. DashScope also has region and workspace settings.
+3. Select **Test current configuration** to check the draft profile. Image and video tests ask for confirmation before generating a sample and may incur a provider charge.
+4. Save the profile. The first profile for each type becomes its default. Use **Make default** to change it later.
 
-- **OpenAI API**: `https://api.openai.com/v1`
-- **Claude API**: Requires compatibility layer
-- **Proxy Services**: Enter the corresponding endpoint
-- **Local Ollama**: `http://localhost:11434/v1`
+For custom endpoints, expand **API and generation settings** to set the protocol, URL, model ID, timeout, custom headers, and applicable media parameters. Compatible endpoints support HTTPS and local HTTP, for example with Ollama at `http://localhost:11434/v1`.
 
-### Configuration Steps
+### Workbench sidebar
 
-1. Open Obsidian Settings → Community Plugins → AI Workbench
-2. Fill in the configuration:
-   - **API Endpoint**: Your API address
-   - **API Key**: Your secret key
-   - **Model**: gpt-4o-mini / gpt-4 / other models
-3. Save settings
+- **Writing** groups note actions, templates, and Xiaohongshu formatting.
+- **Media** groups WeChat article illustrations, short-video prompts, reference images, and video generation. Confirm a prepared prompt to write it to the source note.
+- **Publish** groups the draft editor, platform settings, and Xiaohongshu format-and-save.
 
 ### Keyboard Shortcuts
 

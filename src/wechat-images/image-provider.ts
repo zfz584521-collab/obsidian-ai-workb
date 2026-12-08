@@ -4,11 +4,14 @@ import {
     ImageGenerationSettings,
     ImageProvider
 } from './types';
+import { apiRoute, requestHeaders, type ModelErrorCode } from '../services/model-http';
 
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const ALLOWED_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 export class ImageProviderError extends Error {
+    causeCode?: ModelErrorCode;
+
     constructor(
         message: string,
         public readonly retryable: boolean,
@@ -65,7 +68,7 @@ function detectImage(bytes: Uint8Array): GeneratedImage | undefined {
     return undefined;
 }
 
-function normalizeImage(bytes: Uint8Array, declaredMime?: string): GeneratedImage {
+export function normalizeImage(bytes: Uint8Array, declaredMime?: string): GeneratedImage {
     if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) {
         throw new ImageProviderError('图片数据大小无效', false);
     }
@@ -104,7 +107,7 @@ export class OpenAICompatibleImageProvider implements ImageProvider {
 
     async generate(request: ImageGenerationRequest): Promise<GeneratedImage> {
         const endpoint = validateUrl(this.settings.endpoint);
-        const url = `${endpoint.toString().replace(/\/$/, '')}/images/generations`;
+        const url = apiRoute(endpoint.toString(), '/images/generations');
         const controller = new AbortController();
         const timeoutId = setTimeout(
             () => controller.abort(),
@@ -114,10 +117,7 @@ export class OpenAICompatibleImageProvider implements ImageProvider {
         try {
             const response = await this.fetchFn(url, {
                 method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'Authorization': `Bearer ${this.settings.apiKey}`
-                },
+                headers: requestHeaders(this.settings),
                 body: JSON.stringify({
                     model: this.settings.model,
                     prompt: request.prompt,

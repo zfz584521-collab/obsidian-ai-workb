@@ -46,6 +46,40 @@ export interface SettingsTranslations {
   timeout: string;
   timeoutDesc: string;
 
+  // Model profiles (multi-provider configuration)
+  modelsChat: string;
+  modelsImage: string;
+  modelsVideo: string;
+  modelActive: string;
+  modelActiveDesc: string;
+  modelProfiles: string;
+  modelAddProfile: string;
+  modelEditProfile: string;
+  modelNewProfile: string;
+  modelProvider: string;
+  modelProviderDesc: string;
+  modelName: string;
+  modelNameDesc: string;
+  modelEndpoint: string;
+  modelKey: string;
+  modelModel: string;
+  modelModelDesc: string;
+  modelSize: string;
+  modelDuration: string;
+  modelTimeout: string;
+  modelUse: string;
+  modelDuplicate: string;
+  modelDelete: string;
+  modelDeleteConfirm: string;
+  modelNoProfile: string;
+  modelTest: string;
+  modelTestSuccess: string;
+  modelTestFailed: string;
+  modelCustom: string;
+  modelAdvanced: string;
+  modelAdvancedDesc: string;
+  modelKeyMaskedHint: string;
+
   // Image Generation
   imageGeneration: string;
   imageProvider: string;
@@ -226,6 +260,9 @@ export interface ValidationTranslations {
   jsonInvalid: string;
   keyRequired: string;
   jsonDataRequired: string;
+  modelEndpointRequired: string;
+  modelModelRequired: string;
+  modelNameRequired: string;
 }
 
 export interface ActionTranslations {

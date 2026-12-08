@@ -17,7 +17,7 @@ const SIDEBAR_DEFAULT_CATEGORIES = new Set([
     'other'
 ]);
 
-function defaultPromptId(prompt: Pick<CustomPrompt, 'category' | 'name'>, index: number): string {
+function defaultPromptId(prompt: Pick<CustomPrompt, 'category' | 'automationAction'>, index: number): string {
     if (prompt.automationAction) return `builtin-${prompt.automationAction}`;
     const category = prompt.category || 'uncategorized';
     return `builtin-${category}-${index + 1}`;
@@ -42,7 +42,7 @@ export function withDefaultSidebarPrompts(
     deletedDefaultPromptIds: string[] = []
 ): CustomPrompt[] {
     const deleted = new Set(deletedDefaultPromptIds);
-    const merged = prompts.map(prompt => ({
+    const merged: CustomPrompt[] = prompts.map(prompt => ({
         ...prompt,
         enabled: prompt.enabled !== false
     }));

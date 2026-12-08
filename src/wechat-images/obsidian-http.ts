@@ -102,6 +102,9 @@ export function createObsidianImageFetch(
         const requestHeaders = normalizeHeaders(init?.headers);
         const body = await normalizeBody(init?.body, requestHeaders);
 
+        const signal = init?.signal;
+        const abortError = () => new DOMException('Request aborted', 'AbortError');
+        if (signal?.aborted) throw abortError();
         const responsePromise = requestUrl({
             url,
             method: init?.method,
@@ -109,24 +112,19 @@ export function createObsidianImageFetch(
             body,
             throw: false
         });
-        const response = init?.signal
-            ? await Promise.race([
+        let onAbort: (() => void) | undefined;
+        let response: ObsidianResponse;
+        try {
+            response = signal ? await Promise.race([
                 responsePromise,
                 new Promise<never>((_resolve, reject) => {
-                    if (init.signal?.aborted) {
-                        const error = new Error('aborted');
-                        error.name = 'AbortError';
-                        reject(error);
-                        return;
-                    }
-                    init.signal?.addEventListener('abort', () => {
-                        const error = new Error('aborted');
-                        error.name = 'AbortError';
-                        reject(error);
-                    }, { once: true });
+                    onAbort = () => reject(abortError());
+                    signal.addEventListener('abort', onAbort, { once: true });
                 })
-            ])
-            : await responsePromise;
+            ]) : await responsePromise;
+        } finally {
+            if (onAbort) signal?.removeEventListener('abort', onAbort);
+        }
         const headers = new Headers(response.headers);
 
         return {

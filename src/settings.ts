@@ -1,457 +1,166 @@
+import { configHelp } from './ui/config-help';
 /**
  * Settings Tab - Plugin settings UI
  */
 
 import { App, PluginSettingTab, Setting, Modal, Notice, debounce } from 'obsidian';
 import type AIWorkbenchPlugin from '../main';
-import { WorkbenchSettings, CustomPrompt, ShortcutBinding } from './types';
-import { SETTINGS_DEBOUNCE_MS, MIN_API_KEY_LENGTH, API_KEY_MASK_LENGTH } from './constants';
+import { CustomPrompt, ShortcutBinding } from './types';
+import { PRESET_CATEGORIES } from './services/presets';
+import { SETTINGS_DEBOUNCE_MS } from './constants';
 import { PublishingSettingsRenderer } from './publishing/settings-ui';
 import { DEFAULT_XIAOHONGSHU_FORMATTING_RULES } from './xiaohongshu/formatting';
 import { t, i18n } from './i18n';
+import { renderTabs, ui } from './ui/tabs';
+
+type SettingsSection = 'models' | 'templates' | 'publishing' | 'general';
+import type { ModelKind } from './services/model-profiles';
+import { ModelTester } from './services/model-test';
+import { ModelSettingsUI } from './ui/model-settings';
 
 export class WorkbenchSettingTab extends PluginSettingTab {
     plugin: AIWorkbenchPlugin;
 
-    constructor(app: App, plugin: AIWorkbenchPlugin) {
+    private modelSettings: ModelSettingsUI;
+
+    constructor(app: App, plugin: AIWorkbenchPlugin, fetchFn: typeof fetch) {
         super(app, plugin);
         this.plugin = plugin;
+        this.modelSettings = new ModelSettingsUI(app, plugin, new ModelTester(fetchFn));
+    }
+
+    hide(): void {
+        this.modelSettings.clearPreviews();
+    }
+
+    private section: SettingsSection = 'models';
+    private modelKind: ModelKind = 'chat';
+
+    selectSection(section: SettingsSection): void {
+        this.section = section;
+        if (this.containerEl.isConnected) this.display();
     }
 
     display(): void {
+        this.modelSettings.clearPreviews();
         const { containerEl } = this;
         containerEl.empty();
         containerEl.addClass('ai-workbench-settings');
+        renderTabs(containerEl, ui('工作台设置', 'Workbench settings'), [
+            { id: 'models', label: ui('模型', 'Models') },
+            { id: 'templates', label: ui('模板与输出', 'Templates & output') },
+            { id: 'publishing', label: t('settings.publishingPlatforms') },
+            { id: 'general', label: ui('通用与维护', 'General & maintenance') }
+        ], this.section, (section, panel) => {
+            const help: Record<string, [string, string]> = {
+                models: ['三类模型各自设置默认档案。添加并保存后选择设为默认。API Key 应与地址所属服务商一致。', 'Select a default profile for each model type. Add, save and make default. The API key must belong to the endpoint provider.'],
+                templates: ['模板填写任务名称和指令，输出方式决定追加、替换或新建笔记。导入时填写本插件导出的模板 JSON。', 'Set a task name and instructions. Output mode controls appending, replacing or creating notes. Import accepts exported template JSON.'],
+                publishing: ['配置并启用目标平台，再从侧栏发布页编辑和提交草稿。官方接口使用平台凭据，Webhook 使用自己的中转地址和鉴权。', 'Configure and enable platforms, then edit and submit drafts in Publish. Official APIs use platform credentials; webhooks use your gateway URL and authentication.'],
+                general: ['设置语言、快捷键、右键菜单和备份。快捷键选择操作、按键及修饰键。备份管理可恢复笔记修改。', 'Configure language, shortcuts, context menus and backups. Shortcuts require an action, key and modifiers. Backup management restores note changes.']
+            };
+            configHelp(panel, help[section][0], help[section][1]);
+            this.section = section;
+            this.modelSettings.clearPreviews();
+            if (section === 'models') this.renderModelTabs(panel);
+            if (section === 'templates') this.renderTemplates(panel);
+            if (section === 'publishing') this.renderPublishing(panel);
+            if (section === 'general') this.renderGeneral(panel);
+        });
+    }
 
-        // Language Settings (at the top)
-        containerEl.createEl('h2', { text: t('settings.language') });
+    private renderModelTabs(containerEl: HTMLElement): void {
+        const kinds: ModelKind[] = ['chat', 'image', 'video'];
+        renderTabs(containerEl, ui('模型类型', 'Model types'),
+            kinds.map(id => ({ id, label: this.modelTitle(id) })), this.modelKind,
+            (kind, panel) => {
+                this.modelKind = kind;
+                this.modelSettings.render(panel, kind, () => this.display());
+                this.renderModelAdvanced(panel, kind);
+            });
+        this.renderAvatarSettings(containerEl);
+    }
 
-        new Setting(containerEl)
-            .setName(t('settings.language'))
-            .setDesc(t('settings.languageDesc'))
-            .addDropdown(dropdown => dropdown
-                .addOption('auto', t('settings.languageAuto'))
-                .addOption('zh-CN', t('settings.languageZhCN'))
-                .addOption('en', t('settings.languageEn'))
-                .setValue(this.plugin.settings.i18n.language)
-                .onChange(async (value: 'auto' | 'zh-CN' | 'en') => {
-                    this.plugin.settings.i18n.language = value;
-                    await this.plugin.saveSettings();
-                    // Update i18n service
-                    const obsidianLocale = (this.app.vault as any).getConfig?.('locale')?.toString();
-                    i18n.setLanguage(value, obsidianLocale);
-                    // Re-render settings to show updated language
-                    this.display();
-                }));
+    /** 数字人口播连接与生成偏好配置（独立于模型档案体系）。 */
+    private renderAvatarSettings(container: HTMLElement): void {
+        const avatar = this.plugin.settings.avatars;
+        const section = container.createDiv({ cls: 'ai-workbench-avatar-settings' });
+        section.createEl('h3', { text: ui('数字人口播', 'Digital human presenter') });
 
-        // API Settings
-        containerEl.createEl('h2', { text: t('settings.apiConfig') });
-
-        new Setting(containerEl)
-            .setName(t('settings.apiEndpoint'))
-            .setDesc(t('settings.apiEndpointDesc'))
-            .addText(text => text
-                .setPlaceholder('https://api.openai.com/v1')
-                .setValue(this.plugin.settings.api.endpoint)
-                .onChange(debounce(async (value: string) => {
-                    // 验证endpoint格式
-                    if (value && !this.validateEndpoint(value)) {
-                        new Notice(t('validation.apiEndpointInvalid'));
-                        return;
-                    }
-
-                    this.plugin.settings.api.endpoint = value;
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.apiKey'))
-            .setDesc(t('settings.apiKeyDesc'))
-            .addText(text => text
-                .setPlaceholder('sk-...')
-                .setValue(this.maskApiKey(this.plugin.settings.api.apiKey))
-                .onChange(debounce(async (value: string) => {
-                    // 如果是掩码显示，忽略
-                    if (value.includes('...')) {
-                        return;
-                    }
-
-                    // 验证API密钥格式
-                    if (value && !this.validateApiKey(value)) {
-                        new Notice(t('validation.apiKeyInvalid'));
-                        return;
-                    }
-
-                    this.plugin.settings.api.apiKey = value;
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.model'))
-            .setDesc(t('settings.modelDesc'))
-            .addText(text => text
-                .setPlaceholder('gpt-4o-mini')
-                .setValue(this.plugin.settings.api.model)
-                .onChange(debounce(async (value: string) => {
-                    this.plugin.settings.api.model = value;
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.timeout'))
-            .setDesc(t('settings.timeoutDesc'))
-            .addSlider(slider => slider
-                .setLimits(10, 300, 10)
-                .setValue(this.plugin.settings.api.timeout)
-                .setDynamicTooltip()
-                .onChange(async (value) => {
-                    this.plugin.settings.api.timeout = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        // Image Generation Settings
-        containerEl.createEl('h2', { text: t('settings.imageGeneration') });
-
-        new Setting(containerEl)
-            .setName(t('settings.imageProvider'))
-            .setDesc(t('settings.imageProviderDesc'))
-            .addDropdown(dropdown => dropdown
-                .addOption('openai-compatible', 'OpenAI 兼容 API')
-                .setValue(this.plugin.settings.images.provider)
-                .onChange(async (value: 'openai-compatible') => {
-                    this.plugin.settings.images.provider = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.imageApiEndpoint'))
-            .setDesc(t('settings.imageApiEndpointDesc'))
-            .addText(text => text
-                .setPlaceholder('https://api3.wlai.vip/v1')
-                .setValue(this.plugin.settings.images.endpoint)
-                .onChange(debounce(async (value: string) => {
-                    if (value && !this.validateEndpoint(value)) {
-                        new Notice(t('validation.httpsRequired'));
-                        return;
-                    }
-                    this.plugin.settings.images.endpoint = value;
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.imageApiKey'))
-            .setDesc(t('settings.imageApiKeyDesc'))
-            .addText(text => text
-                .setPlaceholder('sk-...')
-                .setValue(this.maskApiKey(this.plugin.settings.images.apiKey))
-                .onChange(debounce(async (value: string) => {
-                    if (value.includes('...')) return;
-                    this.plugin.settings.images.apiKey = value;
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.imageModel'))
-            .addText(text => text
-                .setPlaceholder('gpt-image-1')
-                .setValue(this.plugin.settings.images.model)
-                .onChange(debounce(async (value: string) => {
-                    this.plugin.settings.images.model = value.trim();
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.imageSize'))
-            .setDesc(t('settings.imageSizeDesc'))
-            .addText(text => text
-                .setPlaceholder('1536x1024')
-                .setValue(this.plugin.settings.images.size)
-                .onChange(debounce(async (value: string) => {
-                    this.plugin.settings.images.size = value.trim();
-                    await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
-
-        new Setting(containerEl)
-            .setName(t('settings.imageTimeout'))
-            .setDesc(t('settings.imageTimeoutDesc'))
-            .addSlider(slider => slider
-                .setLimits(30, 300, 10)
-                .setValue(this.plugin.settings.images.timeout)
-                .setDynamicTooltip()
-                .onChange(async value => {
-                    this.plugin.settings.images.timeout = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.retryCount'))
-            .addSlider(slider => slider
-                .setLimits(0, 5, 1)
-                .setValue(this.plugin.settings.images.retryCount)
-                .setDynamicTooltip()
-                .onChange(async value => {
-                    this.plugin.settings.images.retryCount = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.concurrency'))
-            .addSlider(slider => slider
-                .setLimits(1, 5, 1)
-                .setValue(this.plugin.settings.images.concurrency)
-                .setDynamicTooltip()
-                .onChange(async value => {
-                    this.plugin.settings.images.concurrency = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.maxImages'))
-            .addSlider(slider => slider
-                .setLimits(1, 10, 1)
-                .setValue(this.plugin.settings.images.maxImages)
-                .setDynamicTooltip()
-                .onChange(async value => {
-                    this.plugin.settings.images.maxImages = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.previewPrompt'))
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.images.previewTasks)
-                .onChange(async value => {
-                    this.plugin.settings.images.previewTasks = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.keepOriginalPrompts'))
-            .setDesc(t('settings.keepOriginalPromptsDesc'))
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.images.keepOriginalPrompts)
-                .onChange(async value => {
-                    this.plugin.settings.images.keepOriginalPrompts = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        // Video Generation Settings
-        containerEl.createEl('h2', { text: t('settings.videoGeneration') });
-
-        new Setting(containerEl)
-            .setName(t('settings.videoProvider'))
-            .setDesc(t('settings.videoProviderDesc'))
-            .addDropdown(dropdown => dropdown
-                .addOption('openai-compatible', 'OpenAI 兼容 API')
-                .addOption('webhook', 'Webhook')
-                .setValue(this.plugin.settings.videos.provider)
-                .onChange(async (value: 'openai-compatible' | 'webhook') => {
-                    this.plugin.settings.videos.provider = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.videoApiEndpoint'))
-            .setDesc(t('settings.videoApiEndpointDesc'))
+        new Setting(section)
+            .setName(ui('接口地址', 'Endpoint'))
             .addText(text => text
                 .setPlaceholder('https://api.example.com/v1')
-                .setValue(this.plugin.settings.videos.endpoint)
-                .onChange(debounce(async (value: string) => {
-                    if (value && !this.validateEndpoint(value)) {
-                        new Notice(t('validation.httpsRequired'));
-                        return;
-                    }
-                    this.plugin.settings.videos.endpoint = value;
+                .setValue(avatar.endpoint)
+                .onChange(async value => {
+                    avatar.endpoint = value.trim();
                     await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
+                }));
 
-        new Setting(containerEl)
-            .setName(t('settings.videoApiKey'))
-            .setDesc(t('settings.videoApiKeyDesc'))
+        new Setting(section)
+            .setName(ui('API Key', 'API Key'))
             .addText(text => text
-                .setPlaceholder('sk-...')
-                .setValue(this.maskApiKey(this.plugin.settings.videos.apiKey))
-                .onChange(debounce(async (value: string) => {
-                    if (value.includes('...')) return;
-                    this.plugin.settings.videos.apiKey = value;
+                .setPlaceholder('API Key')
+                .setValue(avatar.apiKey)
+                .onChange(async value => {
+                    avatar.apiKey = value.trim();
                     await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
+                }));
 
-        new Setting(containerEl)
-            .setName(t('settings.videoModel'))
+        new Setting(section)
+            .setName(ui('数字人模型', 'Presenter model'))
             .addText(text => text
-                .setPlaceholder('video-model')
-                .setValue(this.plugin.settings.videos.model)
-                .onChange(debounce(async (value: string) => {
-                    this.plugin.settings.videos.model = value.trim();
+                .setPlaceholder('avatar / digital-human model')
+                .setValue(avatar.model)
+                .onChange(async value => {
+                    avatar.model = value.trim();
                     await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
+                }));
 
-        new Setting(containerEl)
-            .setName(t('settings.videoSize'))
-            .setDesc(t('settings.videoSizeDesc'))
+        new Setting(section)
+            .setName(ui('画幅尺寸', 'Aspect ratio'))
             .addText(text => text
                 .setPlaceholder('1080x1920')
-                .setValue(this.plugin.settings.videos.size)
-                .onChange(debounce(async (value: string) => {
-                    this.plugin.settings.videos.size = value.trim();
+                .setValue(avatar.aspectRatio)
+                .onChange(async value => {
+                    avatar.aspectRatio = value.trim() || '1080x1920';
                     await this.plugin.saveSettings();
-                }, SETTINGS_DEBOUNCE_MS)));
+                }));
 
-        new Setting(containerEl)
-            .setName(t('settings.videoDuration'))
-            .setDesc(t('settings.videoDurationDesc'))
+        new Setting(section)
+            .setName(ui('口播时长（秒）', 'Duration (seconds)'))
             .addSlider(slider => slider
-                .setLimits(1, 60, 1)
-                .setValue(this.plugin.settings.videos.duration)
+                .setLimits(5, 120, 1)
+                .setValue(avatar.duration)
                 .setDynamicTooltip()
                 .onChange(async value => {
-                    this.plugin.settings.videos.duration = value;
+                    avatar.duration = value;
                     await this.plugin.saveSettings();
                 }));
 
-        new Setting(containerEl)
-            .setName(t('settings.videoTimeout'))
-            .setDesc(t('settings.videoTimeoutDesc'))
-            .addSlider(slider => slider
-                .setLimits(60, 1800, 60)
-                .setValue(this.plugin.settings.videos.timeout)
-                .setDynamicTooltip()
+        new Setting(section)
+            .setName(ui('默认形象 ID', 'Default avatar ID'))
+            .setDesc(ui('任务未选择照片时使用的已训练数字人形象', 'Trained avatar used when no photo is selected'))
+            .addText(text => text
+                .setPlaceholder('avatarId')
+                .setValue(avatar.defaultAvatarId)
                 .onChange(async value => {
-                    this.plugin.settings.videos.timeout = value;
+                    avatar.defaultAvatarId = value.trim();
                     await this.plugin.saveSettings();
                 }));
 
-        new Setting(containerEl)
-            .setName(t('settings.retryCount'))
-            .addSlider(slider => slider
-                .setLimits(0, 5, 1)
-                .setValue(this.plugin.settings.videos.retryCount)
-                .setDynamicTooltip()
+        new Setting(section)
+            .setName(ui('默认音色 ID', 'Default voice ID'))
+            .setDesc(ui('任务未选择声音样本时使用的已克隆音色', 'Cloned voice used when no sample is selected'))
+            .addText(text => text
+                .setPlaceholder('voiceId')
+                .setValue(avatar.defaultVoiceId)
                 .onChange(async value => {
-                    this.plugin.settings.videos.retryCount = value;
+                    avatar.defaultVoiceId = value.trim();
                     await this.plugin.saveSettings();
                 }));
+    }
 
-        new Setting(containerEl)
-            .setName(t('settings.pollInterval'))
-            .addSlider(slider => slider
-                .setLimits(1, 30, 1)
-                .setValue(this.plugin.settings.videos.pollInterval)
-                .setDynamicTooltip()
-                .onChange(async value => {
-                    this.plugin.settings.videos.pollInterval = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.maxPollAttempts'))
-            .addSlider(slider => slider
-                .setLimits(1, 240, 1)
-                .setValue(this.plugin.settings.videos.maxPollAttempts)
-                .setDynamicTooltip()
-                .onChange(async value => {
-                    this.plugin.settings.videos.maxPollAttempts = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        // Output Settings
-        containerEl.createEl('h2', { text: t('settings.outputSettings') });
-
-        new Setting(containerEl)
-            .setName(t('settings.summaryPosition'))
-            .setDesc(t('settings.summaryPositionDesc'))
-            .addDropdown(dropdown => dropdown
-                .addOption('append', t('settings.summaryPositionAppend'))
-                .addOption('prepend', t('settings.summaryPositionPrepend'))
-                .addOption('newFile', t('settings.summaryPositionNewFile'))
-                .setValue(this.plugin.settings.output.summaryPosition)
-                .onChange(async (value: 'append' | 'prepend' | 'newFile') => {
-                    this.plugin.settings.output.summaryPosition = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.outputLanguage'))
-            .setDesc(t('settings.outputLanguageDesc'))
-            .addDropdown(dropdown => dropdown
-                .addOption('auto', t('settings.outputLanguageAuto'))
-                .addOption('zh', t('settings.outputLanguageZh'))
-                .addOption('en', t('settings.outputLanguageEn'))
-                .setValue(this.plugin.settings.output.language)
-                .onChange(async (value: 'auto' | 'zh' | 'en') => {
-                    this.plugin.settings.output.language = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.addTimestamp'))
-            .setDesc(t('settings.addTimestampDesc'))
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.output.includeTimestamp)
-                .onChange(async (value) => {
-                    this.plugin.settings.output.includeTimestamp = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        // Xiaohongshu Formatting
-        containerEl.createEl('h2', { text: '小红书自动排版' });
-        const formattingRules = this.plugin.settings.xiaohongshuFormatting.rules;
-
-        new Setting(containerEl)
-            .setName('排版规则')
-            .setDesc('用于“小红书自动排版”和“排版并发布草稿”的自定义规则。留空时会恢复默认规则。')
-            .addTextArea(text => {
-                text.inputEl.rows = 12;
-                text.inputEl.addClass('ai-workbench-xiaohongshu-formatting-rules');
-                text
-                    .setPlaceholder(DEFAULT_XIAOHONGSHU_FORMATTING_RULES)
-                    .setValue(formattingRules)
-                    .onChange(debounce(async (value: string) => {
-                        this.plugin.settings.xiaohongshuFormatting.rules =
-                            value.trim() || DEFAULT_XIAOHONGSHU_FORMATTING_RULES;
-                        await this.plugin.saveSettings();
-                    }, SETTINGS_DEBOUNCE_MS));
-            });
-
-        // Backup Settings
-        containerEl.createEl('h2', { text: t('settings.backupSettings') });
-
-        new Setting(containerEl)
-            .setName(t('settings.enableBackup'))
-            .setDesc(t('settings.enableBackupDesc'))
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.backup.enabled)
-                .onChange(async (value) => {
-                    this.plugin.settings.backup.enabled = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        new Setting(containerEl)
-            .setName(t('settings.maxBackupCount'))
-            .setDesc(t('settings.maxBackupCountDesc'))
-            .addSlider(slider => slider
-                .setLimits(1, 50, 1)
-                .setValue(this.plugin.settings.backup.maxCount)
-                .setDynamicTooltip()
-                .onChange(async (value) => {
-                    this.plugin.settings.backup.maxCount = value;
-                    await this.plugin.saveSettings();
-                }));
-
-        // Claudian Settings
-        containerEl.createEl('h2', { text: t('settings.claudianIntegration') });
-
-        new Setting(containerEl)
-            .setName(t('settings.showClaudianButton'))
-            .setDesc(t('settings.showClaudianButtonDesc'))
-            .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.claudian.showButton)
-                .onChange(async (value) => {
-                    this.plugin.settings.claudian.showButton = value;
-                    await this.plugin.saveSettings();
-                }));
-
+    private renderTemplates(containerEl: HTMLElement): void {
         // Custom Prompts Settings
         containerEl.createEl('h2', { text: t('settings.customPrompts') });
 
@@ -506,6 +215,96 @@ export class WorkbenchSettingTab extends PluginSettingTab {
                         }
                     });
                     modal.open();
+                }));
+
+        // Output Settings
+        containerEl.createEl('h2', { text: t('settings.outputSettings') });
+
+        new Setting(containerEl)
+            .setName(t('settings.summaryPosition'))
+            .setDesc(t('settings.summaryPositionDesc'))
+            .addDropdown(dropdown => dropdown
+                .addOption('append', t('settings.summaryPositionAppend'))
+                .addOption('prepend', t('settings.summaryPositionPrepend'))
+                .addOption('newFile', t('settings.summaryPositionNewFile'))
+                .setValue(this.plugin.settings.output.summaryPosition)
+                .onChange(async (value: 'append' | 'prepend' | 'newFile') => {
+                    this.plugin.settings.output.summaryPosition = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(t('settings.outputLanguage'))
+            .setDesc(t('settings.outputLanguageDesc'))
+            .addDropdown(dropdown => dropdown
+                .addOption('auto', t('settings.outputLanguageAuto'))
+                .addOption('zh', t('settings.outputLanguageZh'))
+                .addOption('en', t('settings.outputLanguageEn'))
+                .setValue(this.plugin.settings.output.language)
+                .onChange(async (value: 'auto' | 'zh' | 'en') => {
+                    this.plugin.settings.output.language = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(t('settings.addTimestamp'))
+            .setDesc(t('settings.addTimestampDesc'))
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.output.includeTimestamp)
+                .onChange(async (value) => {
+                    this.plugin.settings.output.includeTimestamp = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        // Xiaohongshu Formatting
+        containerEl.createEl('h2', { text: ui('小红书自动排版', 'Xiaohongshu formatting') });
+        const formattingRules = this.plugin.settings.xiaohongshuFormatting.rules;
+
+        new Setting(containerEl)
+            .setName(ui('排版规则', 'Formatting rules'))
+            .setDesc(ui('用于小红书排版和草稿保存。留空恢复默认规则。', 'Used for Xiaohongshu formatting and saving drafts. Leave empty to restore the defaults.'))
+            .addTextArea(text => {
+                text.inputEl.rows = 12;
+                text.inputEl.addClass('ai-workbench-xiaohongshu-formatting-rules');
+                text
+                    .setPlaceholder(DEFAULT_XIAOHONGSHU_FORMATTING_RULES)
+                    .setValue(formattingRules)
+                    .onChange(debounce(async (value: string) => {
+                        this.plugin.settings.xiaohongshuFormatting.rules =
+                            value.trim() || DEFAULT_XIAOHONGSHU_FORMATTING_RULES;
+                        await this.plugin.saveSettings();
+                    }, SETTINGS_DEBOUNCE_MS));
+            });
+
+    }
+
+    private renderPublishing(containerEl: HTMLElement): void {
+        // Publishing platform settings
+        containerEl.createEl('h2', { text: t('settings.publishingPlatforms') });
+        new PublishingSettingsRenderer(this.app, this.plugin, containerEl).render();
+
+    }
+
+    private renderGeneral(containerEl: HTMLElement): void {
+        // Language Settings (at the top)
+        containerEl.createEl('h2', { text: t('settings.language') });
+
+        new Setting(containerEl)
+            .setName(t('settings.language'))
+            .setDesc(t('settings.languageDesc'))
+            .addDropdown(dropdown => dropdown
+                .addOption('auto', t('settings.languageAuto'))
+                .addOption('zh-CN', t('settings.languageZhCN'))
+                .addOption('en', t('settings.languageEn'))
+                .setValue(this.plugin.settings.i18n.language)
+                .onChange(async (value: 'auto' | 'zh-CN' | 'en') => {
+                    this.plugin.settings.i18n.language = value;
+                    await this.plugin.saveSettings();
+                    // Update i18n service
+                    const obsidianLocale = (this.app.vault as any).getConfig?.('locale')?.toString();
+                    i18n.setLanguage(value, obsidianLocale);
+                    // Re-render settings to show updated language
+                    this.display();
                 }));
 
         // Keyboard Shortcuts
@@ -575,9 +374,43 @@ export class WorkbenchSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
-        // Publishing platform settings
-        containerEl.createEl('h2', { text: t('settings.publishingPlatforms') });
-        new PublishingSettingsRenderer(this.app, this.plugin, containerEl).render();
+        // Backup Settings
+        containerEl.createEl('h2', { text: t('settings.backupSettings') });
+
+        new Setting(containerEl)
+            .setName(t('settings.enableBackup'))
+            .setDesc(t('settings.enableBackupDesc'))
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.backup.enabled)
+                .onChange(async (value) => {
+                    this.plugin.settings.backup.enabled = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName(t('settings.maxBackupCount'))
+            .setDesc(t('settings.maxBackupCountDesc'))
+            .addSlider(slider => slider
+                .setLimits(1, 50, 1)
+                .setValue(this.plugin.settings.backup.maxCount)
+                .setDynamicTooltip()
+                .onChange(async (value) => {
+                    this.plugin.settings.backup.maxCount = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        // Claudian Settings
+        containerEl.createEl('h2', { text: t('settings.claudianIntegration') });
+
+        new Setting(containerEl)
+            .setName(t('settings.showClaudianButton'))
+            .setDesc(t('settings.showClaudianButtonDesc'))
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.claudian.showButton)
+                .onChange(async (value) => {
+                    this.plugin.settings.claudian.showButton = value;
+                    await this.plugin.saveSettings();
+                }));
 
         // UI Settings
         containerEl.createEl('h2', { text: t('settings.uiSettings') });
@@ -625,6 +458,147 @@ export class WorkbenchSettingTab extends PluginSettingTab {
                 }));
     }
 
+    // ============ Model Profiles ============
+
+    private modelTitle(kind: ModelKind): string {
+        if (kind === 'chat') return ui('文字模型', 'Text models');
+        if (kind === 'image') return ui('生图模型', 'Image models');
+        return ui('视频模型', 'Video models');
+    }
+
+    private renderModelAdvanced(container: HTMLElement, kind: ModelKind): void {
+        if (kind === 'chat') return;
+
+        container.createEl('h3', { text: t('settings.modelAdvanced') });
+
+        if (kind === 'image') {
+            new Setting(container)
+                .setName(t('settings.retryCount'))
+                .addSlider(slider => slider
+                    .setLimits(0, 5, 1)
+                    .setValue(this.plugin.settings.images.retryCount)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.images.retryCount = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(t('settings.concurrency'))
+                .addSlider(slider => slider
+                    .setLimits(1, 5, 1)
+                    .setValue(this.plugin.settings.images.concurrency)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.images.concurrency = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(t('settings.maxImages'))
+                .addSlider(slider => slider
+                    .setLimits(1, 10, 1)
+                    .setValue(this.plugin.settings.images.maxImages)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.images.maxImages = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(t('settings.previewPrompt'))
+                .addToggle(toggle => toggle
+                    .setValue(this.plugin.settings.images.previewTasks)
+                    .onChange(async value => {
+                        this.plugin.settings.images.previewTasks = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(t('settings.keepOriginalPrompts'))
+                .setDesc(t('settings.keepOriginalPromptsDesc'))
+                .addToggle(toggle => toggle
+                    .setValue(this.plugin.settings.images.keepOriginalPrompts)
+                    .onChange(async value => {
+                        this.plugin.settings.images.keepOriginalPrompts = value;
+                        await this.plugin.saveSettings();
+                    }));
+        }
+
+        if (kind === 'video') {
+            new Setting(container)
+                .setName(t('settings.retryCount'))
+                .addSlider(slider => slider
+                    .setLimits(0, 5, 1)
+                    .setValue(this.plugin.settings.videos.retryCount)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.videos.retryCount = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(t('settings.pollInterval'))
+                .addSlider(slider => slider
+                    .setLimits(1, 30, 1)
+                    .setValue(this.plugin.settings.videos.pollInterval)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.videos.pollInterval = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(t('settings.maxPollAttempts'))
+                .addSlider(slider => slider
+                    .setLimits(1, 240, 1)
+                    .setValue(this.plugin.settings.videos.maxPollAttempts)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.videos.maxPollAttempts = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(ui('口播语速（字/秒）', 'Narration speed (chars/sec)'))
+                .setDesc(ui('按口播文案字数估算片段时长；语速越快，同等文案所需时长越短',
+                    'Estimates clip duration from narration length; faster speech means shorter clips'))
+                .addSlider(slider => slider
+                    .setLimits(2, 8, 0.5)
+                    .setValue(this.plugin.settings.videos.charsPerSecond)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.videos.charsPerSecond = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(ui('单段时长上限（秒）', 'Max clip duration (seconds)'))
+                .setDesc(ui('单个口播片段的最长时长，口播再长也不超过此值',
+                    'Longest duration of a single narration clip, whatever the script length'))
+                .addSlider(slider => slider
+                    .setLimits(10, 60, 5)
+                    .setValue(this.plugin.settings.videos.maxClipDuration)
+                    .setDynamicTooltip()
+                    .onChange(async value => {
+                        this.plugin.settings.videos.maxClipDuration = value;
+                        await this.plugin.saveSettings();
+                    }));
+
+            new Setting(container)
+                .setName(ui('ffmpeg 路径', 'ffmpeg path'))
+                .setDesc(ui('用于把多个视频片段合成为长视频；留空时使用系统 PATH 中的 ffmpeg',
+                    'Used to merge clips into one video; leave empty to use ffmpeg from PATH'))
+                .addText(text => text
+                    .setPlaceholder('ffmpeg 或 C:\\ffmpeg\\bin\\ffmpeg.exe')
+                    .setValue(this.plugin.settings.videos.ffmpegPath)
+                    .onChange(async value => {
+                        this.plugin.settings.videos.ffmpegPath = value.trim();
+                        await this.plugin.saveSettings();
+                    }));
+        }
+    }
+
     private renderCustomPrompts(container: HTMLElement) {
         container.empty();
         const prompts = this.plugin.getCustomPromptsService().getAll();
@@ -646,7 +620,7 @@ export class WorkbenchSettingTab extends PluginSettingTab {
             const actions = item.createDiv({ cls: 'prompt-actions' });
 
             new Setting(actions)
-                .setName(prompt.enabled === false ? '已关闭' : '已启用')
+                .setName(prompt.enabled === false ? ui('已关闭', 'Disabled') : ui('已启用', 'Enabled'))
                 .addToggle(toggle => toggle
                     .setValue(prompt.enabled !== false)
                     .onChange(async (value) => {
@@ -705,48 +679,13 @@ export class WorkbenchSettingTab extends PluginSettingTab {
         }
     }
 
-    /**
-     * Mask API key for display (show first N and last N characters)
-     */
-    private maskApiKey(key: string): string {
-        if (!key || key.length < API_KEY_MASK_LENGTH * 3) return key;
-        return key.substring(0, API_KEY_MASK_LENGTH) + '...' + key.substring(key.length - API_KEY_MASK_LENGTH);
-    }
 
-    /**
-     * Validate API key format
-     */
-    private validateApiKey(key: string): boolean {
-        // Common API key formats:
-        // OpenAI: sk-... (starts with sk-)
-        // Anthropic: sk-ant-... (starts with sk-ant-)
-        // Other providers may have different formats
-        // At minimum, key should meet the minimum length requirement and contain only alphanumeric and hyphens
-        if (key.length < MIN_API_KEY_LENGTH) return false;
-
-        // Allow alphanumeric, hyphens, and underscores
-        return /^[a-zA-Z0-9\-_]+$/.test(key);
-    }
-
-    /**
-     * Validate API endpoint URL
-     */
-    private validateEndpoint(endpoint: string): boolean {
-        try {
-            const url = new URL(endpoint);
-            // Only allow HTTPS (production) or HTTP (localhost)
-            return url.protocol === 'https:' ||
-                   (url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1'));
-        } catch {
-            return false;
-        }
-    }
 }
 
 /**
  * Custom Prompt Edit Modal
  */
-class CustomPromptModal extends Modal {
+export class CustomPromptModal extends Modal {
     private onSave: (prompt: Omit<CustomPrompt, 'id' | 'createdAt' | 'updatedAt'>) => void;
     private existingPrompt?: CustomPrompt;
 
@@ -755,6 +694,7 @@ class CustomPromptModal extends Modal {
     private prompt: string = '';
     private outputMode: 'append' | 'prepend' | 'newFile' | 'replace' | 'selection' = 'append';
     private enabled: boolean = true;
+    private category: string = 'basic';
 
     constructor(
         app: App,
@@ -771,6 +711,7 @@ class CustomPromptModal extends Modal {
             this.prompt = existingPrompt.prompt;
             this.outputMode = existingPrompt.outputMode;
             this.enabled = existingPrompt.enabled !== false;
+            this.category = existingPrompt.category || 'basic';
         }
     }
 
@@ -800,13 +741,24 @@ class CustomPromptModal extends Modal {
             .setName(t('settings.promptTemplate'))
             .setDesc(t('settings.promptTemplateDesc'))
             .addTextArea(text => text
-                .setPlaceholder('请帮我...')
+                .setPlaceholder(ui('请帮我…', 'Help me…'))
                 .setValue(this.prompt)
                 .onChange(value => this.prompt = value));
 
         new Setting(contentEl)
-            .setName('启用 Prompt')
-            .setDesc('关闭后不会显示在侧边栏、右键菜单和命令入口中')
+            .setName(ui('归属模块', 'Module'))
+            .setDesc(ui('决定该动作显示在侧栏哪个分组中', 'Which sidebar group this action appears in'))
+            .addDropdown(dropdown => {
+                for (const cat of PRESET_CATEGORIES) {
+                    dropdown.addOption(cat.id, ui(cat.name, cat.name));
+                }
+                dropdown.setValue(this.category);
+                dropdown.onChange(value => this.category = value);
+            });
+
+        new Setting(contentEl)
+            .setName(ui('启用模板', 'Enable template'))
+            .setDesc(ui('关闭后从侧栏、右键菜单和命令入口隐藏。', 'Hide disabled templates from the sidebar, context menu, and command palette.'))
             .addToggle(toggle => toggle
                 .setValue(this.enabled)
                 .onChange(value => this.enabled = value));
@@ -844,7 +796,7 @@ class CustomPromptModal extends Modal {
                         prompt: this.prompt.trim(),
                         outputMode: this.outputMode,
                         enabled: this.enabled,
-                        category: this.existingPrompt?.category,
+                        category: this.category,
                         automationAction: this.existingPrompt?.automationAction
                     });
                     this.close();
@@ -895,7 +847,9 @@ class ShortcutModal extends Modal {
                 dropdown.addOption('mindmap', t('actions.mindmap'));
                 dropdown.addOption('mermaid', t('actions.mermaid'));
                 dropdown.addOption('wechat-insert-images', t('actions.wechatInsertImages'));
-                dropdown.addOption('generate-short-video', '一键生成短视频');
+                dropdown.addOption('generate-short-video', ui('生成短视频片段', 'Generate clips'));
+                dropdown.addOption('merge-short-video', ui('一键合成短视频', 'Merge video'));
+                dropdown.addOption('generate-digital-human', ui('生成数字人口播', 'Generate presenter video'));
 
                 for (const prompt of this.customPrompts) {
                     dropdown.addOption(`custom:${prompt.id}`, `${t('actions.custom')}: ${prompt.name}`);

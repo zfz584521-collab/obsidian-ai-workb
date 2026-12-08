@@ -106,6 +106,8 @@ export class PublishEditorModal extends Modal {
     private activePlatform: PublishingPlatform;
     private submitting = false;
     private lastResult: PublishTaskResult | null = null;
+    private mediaObjectUrls = new Map<string, string>();
+    private loadedMediaCache = new Map<string, PublishMedia>();
 
     constructor(
         app: App,
@@ -124,7 +126,13 @@ export class PublishEditorModal extends Modal {
     }
 
     onClose(): void {
+        this.revokeMediaUrls();
         this.contentEl.empty();
+    }
+
+    private revokeMediaUrls(): void {
+        this.mediaObjectUrls.forEach(url => URL.revokeObjectURL(url));
+        this.mediaObjectUrls.clear();
     }
 
     private render(): void {
@@ -352,6 +360,53 @@ export class PublishEditorModal extends Modal {
         }
     }
 
+    private async ensureMediaData(media: PublishMedia): Promise<PublishMedia> {
+        if (media.data || media.source === 'remote' || !this.loadMedia) return media;
+        const cached = this.loadedMediaCache.get(media.path);
+        if (cached) return cached;
+        const loaded = await this.loadMedia(media);
+        this.loadedMediaCache.set(media.path, loaded);
+        return loaded;
+    }
+
+    private mediaObjectUrl(media: PublishMedia): string | undefined {
+        if (!media.data) return undefined;
+        const cached = this.mediaObjectUrls.get(media.path);
+        if (cached) return cached;
+        const fallback = media.kind === 'video' ? 'video/mp4' : 'image/png';
+        const blob = new Blob([media.data], { type: media.mimeType || fallback });
+        const url = URL.createObjectURL(blob);
+        this.mediaObjectUrls.set(media.path, url);
+        return url;
+    }
+
+    private renderThumb(container: HTMLElement, media: PublishMedia): void {
+        const thumb = container.createDiv({ cls: 'ai-workbench-media-thumb' });
+        const el = media.kind === 'video'
+            ? thumb.createEl('video', { attr: { muted: true, preload: 'metadata', playsinline: true } })
+            : thumb.createEl('img', { attr: { alt: media.name, loading: 'lazy' } });
+
+        const objectUrl = this.mediaObjectUrl(media);
+        if (objectUrl) {
+            el.setAttribute('src', objectUrl);
+            return;
+        }
+        if (media.remoteUrl) {
+            el.setAttribute('src', media.remoteUrl);
+            return;
+        }
+        thumb.addClass('ai-workbench-media-thumb--placeholder');
+        void this.ensureMediaData(media)
+            .then(loaded => {
+                const url = this.mediaObjectUrl(loaded);
+                if (url) {
+                    thumb.removeClass('ai-workbench-media-thumb--placeholder');
+                    el.setAttribute('src', url);
+                }
+            })
+            .catch(() => undefined);
+    }
+
     private renderMediaEditor(
         container: HTMLElement,
         content: PublishContent,
@@ -365,6 +420,7 @@ export class PublishEditorModal extends Modal {
 
         content.images.forEach((image, index) => {
             const row = list.createDiv({ cls: 'ai-workbench-media-row' });
+            this.renderThumb(row, image);
             row.createEl('span', {
                 text: `${content.cover?.path === image.path ? t('publishing.cover') + ' · ' : ''}${image.name}`
             });
@@ -390,6 +446,7 @@ export class PublishEditorModal extends Modal {
 
         if (content.video) {
             const row = list.createDiv({ cls: 'ai-workbench-media-row' });
+            this.renderThumb(row, content.video);
             row.createEl('span', { text: `${t('publishing.video')} · ${content.video.name}` });
             const removeButton = row.createEl('button', { text: t('publishing.remove') });
             removeButton.addEventListener('click', () => {

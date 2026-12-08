@@ -35,7 +35,7 @@ export interface PublishingSettings {
 }
 
 export interface PublishMedia {
-    kind: 'image' | 'video';
+    kind: 'image' | 'video' | 'audio';
     source: 'vault' | 'remote';
     path: string;
     name: string;

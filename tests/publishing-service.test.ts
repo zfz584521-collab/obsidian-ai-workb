@@ -17,6 +17,7 @@ class FakeAdapter implements PlatformAdapter {
     createCalls = 0;
     active = 0;
     maxActive = 0;
+    lastRequest?: PlatformPublishRequest;
 
     constructor(
         public platform: PublishingPlatform,
@@ -41,7 +42,8 @@ class FakeAdapter implements PlatformAdapter {
         return { success: true, message: 'ok' };
     }
 
-    async createDraft(): Promise<PlatformPublishResult> {
+    async createDraft(request: PlatformPublishRequest): Promise<PlatformPublishResult> {
+        this.lastRequest = request;
         this.createCalls += 1;
         this.active += 1;
         this.maxActive = Math.max(this.maxActive, this.active);
@@ -226,6 +228,36 @@ test('an adapter exception does not cancel other platforms', async () => {
     assert.equal(result.status, 'partial');
     assert.equal(result.results.wechat?.success, true);
     assert.equal(result.results.x?.error?.code, 'ADAPTER_ERROR');
+});
+
+test('publishAll adapts body markdown to each platform', async () => {
+    const wechat = new FakeAdapter('wechat', [success('wechat')]);
+    const douyin = new FakeAdapter('douyin', [success('douyin')]);
+    const { service } = createService({ wechat, douyin });
+    const input = inputFor(['wechat', 'douyin']);
+    input.content.bodyMarkdown = [
+        '正文段落。',
+        '',
+        '![[assets/pic.png]]',
+        '![[assets/clip.mp4]]',
+        '',
+        '## AI 合成长视频',
+        '![[assets/merged.mp4]]'
+    ].join('\n');
+
+    await service.publishAll(input);
+
+    const wechatBody = wechat.lastRequest?.content.bodyMarkdown || '';
+    const douyinBody = douyin.lastRequest?.content.bodyMarkdown || '';
+
+    assert.match(wechatBody, /正文段落。/);
+    assert.match(wechatBody, /pic\.png/);
+    assert.doesNotMatch(wechatBody, /clip\.mp4/);
+    assert.doesNotMatch(wechatBody, /AI 合成长视频/);
+
+    assert.match(douyinBody, /正文段落。/);
+    assert.doesNotMatch(douyinBody, /pic\.png/);
+    assert.doesNotMatch(douyinBody, /clip\.mp4/);
 });
 
 test('platform requests respect the configured timeout', async () => {

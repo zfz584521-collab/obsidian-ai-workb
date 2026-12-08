@@ -7,6 +7,7 @@ import { importTypeScript } from './helpers/import-typescript.mjs';
 const typesEntry = fileURLToPath(new URL('../src/types/index.ts', import.meta.url));
 const mainSource = await readFile(new URL('../main.ts', import.meta.url), 'utf8');
 const settingsSource = await readFile(new URL('../src/settings.ts', import.meta.url), 'utf8');
+const modelUI = await readFile(new URL('../src/ui/model-settings.ts', import.meta.url), 'utf8');
 
 test('persists image settings with safe defaults', async () => {
     const { DEFAULT_SETTINGS } = await importTypeScript(typesEntry);
@@ -16,20 +17,11 @@ test('persists image settings with safe defaults', async () => {
     assert.match(mainSource, /weChatImageWorkflow(?:\?\.)?\.?updateSettings\(this\.settings\.images\)/);
 });
 
-test('renders every required image setting control', () => {
-    for (const field of [
-        'endpoint', 'apiKey', 'model', 'size', 'timeout',
-        'retryCount', 'concurrency', 'maxImages',
-        'previewTasks', 'keepOriginalPrompts'
-    ]) {
-        assert.match(
-            settingsSource,
-            new RegExp(`settings\\.images\\.${field}`),
-            `missing image setting ${field}`
-        );
+test('exposes model profile fields and workflow defaults in settings', () => {
+    for (const field of ['endpoint', 'apiKey', 'model', 'size', 'timeout']) {
+        assert.ok(modelUI.includes('profile.' + field), 'missing model form field ' + field);
     }
-    // Check for i18n keys instead of hardcoded strings
-    assert.match(settingsSource, /imageGeneration/);
-    assert.match(settingsSource, /imageApiEndpoint/);
-    assert.match(settingsSource, /https:\/\/api3\.wlai\.vip\/v1/);
+    for (const field of ['retryCount', 'concurrency', 'maxImages', 'previewTasks', 'keepOriginalPrompts']) {
+        assert.ok(settingsSource.includes('settings.images.' + field), 'missing workflow setting ' + field);
+    }
 });

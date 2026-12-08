@@ -6,6 +6,7 @@ import {
     extractTitle,
     extractTitleOptions,
     findMediaReferences,
+    preparePlatformBody,
     preparePublishBody,
     stripFrontmatter
 } from '../src/publishing/content';
@@ -155,6 +156,101 @@ test('preparePublishBody treats decorative正文 divider as body start', () => {
     ].join('\n');
 
     assert.equal(preparePublishBody(markdown), '正文内容');
+});
+
+test('preparePublishBody removes image-task annotation lines from the body', () => {
+    const markdown = [
+        '哈喽我是石榴爸爸，最近挖到全网最干的 LLM 知识库搭建长文。',
+        '',
+        '【配图1 - 位置：开头下方】',
+        '🖼️ 图片描述：年轻人坐在明亮的书桌前，对着笔记本电脑查看知识图谱界面',
+        '🎨 AI绘图提示词：明亮现代的居家办公场景，暖色调清新科技风，high quality',
+        '位置：开头下方',
+        '',
+        '你现在用 AI 的方式，本质上就是在用一个失忆的搜索引擎。'
+    ].join('\n');
+
+    assert.equal(
+        preparePublishBody(markdown),
+        '哈喽我是石榴爸爸，最近挖到全网最干的 LLM 知识库搭建长文。\n\n你现在用 AI 的方式，本质上就是在用一个失忆的搜索引擎。'
+    );
+});
+
+test('preparePublishBody removes the whole image-failure quote block', () => {
+    const markdown = [
+        '正常正文段落。',
+        '',
+        '> [!warning] 配图生成失败',
+        '> 本位置的图片未生成成功：任务超时',
+        '> 提示词：bright office scene',
+        '',
+        '后续正常正文。'
+    ].join('\n');
+
+    assert.equal(preparePublishBody(markdown), '正常正文段落。\n\n后续正常正文。');
+});
+
+test('preparePublishBody strips internal workflow sections as a whole', () => {
+    const markdown = [
+        '开头正文段落。',
+        '',
+        '结尾正文段落。',
+        '',
+        '## AI 短视频提示词',
+        '把文案改写成视频提示词。',
+        '',
+        '## AI 短视频参考图',
+        '![[assets/ref-01.png]]',
+        '',
+        '## AI 生成短视频',
+        '![[assets/video-01.mp4]]',
+        '',
+        '## AI 合成长视频',
+        '![[assets/video-merged-01.mp4]]',
+        '',
+        '## 配图',
+        '![[assets/inline-01.png]]'
+    ].join('\n');
+
+    assert.equal(preparePublishBody(markdown), '开头正文段落。\n\n结尾正文段落。');
+});
+
+test('preparePlatformBody keeps images but drops video embeds for article platforms', () => {
+    const markdown = [
+        '开头正文段落。',
+        '',
+        '结尾正文段落。',
+        '',
+        '![[assets/body-image.png]]',
+        '![[assets/body-clip.mp4]]',
+        '',
+        '## AI 生成短视频',
+        '![[assets/video-01.mp4]]'
+    ].join('\n');
+
+    assert.equal(
+        preparePlatformBody(markdown, 'wechat'),
+        '开头正文段落。\n\n结尾正文段落。\n\n![[assets/body-image.png]]'
+    );
+});
+
+test('preparePlatformBody drops both image and video embeds for video platforms', () => {
+    const markdown = [
+        '口播文案开头。',
+        '',
+        '口播文案结尾。',
+        '',
+        '![[assets/body-image.png]]',
+        '![[assets/body-clip.mp4]]',
+        '',
+        '## AI 短视频参考图',
+        '![[assets/ref-01.png]]'
+    ].join('\n');
+
+    assert.equal(
+        preparePlatformBody(markdown, 'douyin'),
+        '口播文案开头。\n\n口播文案结尾。'
+    );
 });
 
 test('findMediaReferences reads wiki embeds and markdown images', () => {

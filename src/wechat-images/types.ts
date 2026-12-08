@@ -1,3 +1,5 @@
+import type { ModelProtocol } from '../services/model-profiles';
+
 export type ImageProviderType = 'openai-compatible';
 export type AnchorPlacement = 'before' | 'after';
 
@@ -21,6 +23,8 @@ export interface ArticleImageTask {
 }
 
 export interface ImageGenerationSettings {
+    protocol?: ModelProtocol;
+    headers?: Record<string, string>;
     provider: ImageProviderType;
     endpoint: string;
     apiKey: string;

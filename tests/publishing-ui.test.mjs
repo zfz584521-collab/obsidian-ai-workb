@@ -124,7 +124,7 @@ test('Xiaohongshu automation lives in configurable preset prompts', async () => 
     assert.match(presetsSource, /automationAction:\s*'xiaohongshu-format-publish'/);
     assert.match(defaultPromptsSource, /prompt\.automationAction === defaultPrompt\.automationAction/);
     assert.match(customPromptsSource, /getEnabled\(\)/);
-    assert.match(settingsSource, /setName\(['"].*Prompt['"]\)/);
+    assert.match(settingsSource, /setName\(ui\('启用模板', 'Enable template'\)\)/);
 });
 
 test('automation custom prompts can be deleted from settings', () => {

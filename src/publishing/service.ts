@@ -1,7 +1,8 @@
 import { PublishingAdapterFactory } from './adapters';
 import {
     applyPlatformOverride,
-    createIdempotencyKey
+    createIdempotencyKey,
+    preparePlatformBody
 } from './content';
 import {
     ConnectionTestResult,
@@ -57,7 +58,11 @@ export class PublishingService {
         const requests: Partial<Record<PublishingPlatform, PlatformPublishRequest>> = {};
 
         for (const platform of input.platforms) {
-            const content = applyPlatformOverride(input.content, input.overrides[platform]);
+            const overridden = applyPlatformOverride(input.content, input.overrides[platform]);
+            const content: PublishContent = {
+                ...overridden,
+                bodyMarkdown: preparePlatformBody(overridden.bodyMarkdown, platform)
+            };
             requests[platform] = {
                 taskId,
                 platform,

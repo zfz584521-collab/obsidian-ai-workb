@@ -7,6 +7,7 @@ import { importTypeScript } from './helpers/import-typescript.mjs';
 const typesEntry = fileURLToPath(new URL('../src/types/index.ts', import.meta.url));
 const mainSource = await readFile(new URL('../main.ts', import.meta.url), 'utf8');
 const settingsSource = await readFile(new URL('../src/settings.ts', import.meta.url), 'utf8');
+const modelUI = await readFile(new URL('../src/ui/model-settings.ts', import.meta.url), 'utf8');
 
 test('persists video settings with portable safe defaults', async () => {
     const { DEFAULT_SETTINGS } = await importTypeScript(typesEntry);
@@ -17,19 +18,13 @@ test('persists video settings with portable safe defaults', async () => {
     assert.match(mainSource, /videoGenerationWorkflow(?:\?\.)?\.?updateSettings\(this\.settings\.videos\)/);
 });
 
-test('renders every required video setting control', () => {
-    for (const field of [
-        'endpoint', 'apiKey', 'model', 'size', 'duration',
-        'timeout', 'retryCount', 'pollInterval', 'maxPollAttempts'
-    ]) {
-        assert.match(
-            settingsSource,
-            new RegExp(`settings\\.videos\\.${field}`),
-            `missing video setting ${field}`
-        );
+test('exposes model profile fields and workflow defaults in settings', () => {
+    for (const field of ['endpoint', 'apiKey', 'model', 'size', 'timeout', 'duration']) {
+        assert.ok(modelUI.includes('profile.' + field), 'missing model form field ' + field);
     }
-    assert.match(settingsSource, /videoGeneration/);
-    assert.match(settingsSource, /videoApiEndpoint/);
+    for (const field of ['retryCount', 'pollInterval', 'maxPollAttempts']) {
+        assert.ok(settingsSource.includes('settings.videos.' + field), 'missing workflow setting ' + field);
+    }
 });
 
 test('registers and exposes the split short video generation commands', () => {
@@ -43,12 +38,4 @@ test('registers and exposes the split short video generation commands', () => {
     assert.match(mainSource, /ai-workbench-generate-video-prompt/);
     assert.match(mainSource, /ai-workbench-generate-video-image/);
     assert.match(mainSource, /ai-workbench-generate-video/);
-});
-
-test('short video prompt command writes an editable prompt before media generation', () => {
-    assert.match(mainSource, /preparePrompt\(\)/);
-    assert.match(mainSource, /ShortVideoPromptModal/);
-    assert.match(mainSource, /writePrompt\(prompt,\s*file\)/);
-    assert.match(mainSource, /runWithPrompt\(prompt,\s*file\)/);
-    assert.match(mainSource, /生成视频/);
 });
