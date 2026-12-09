@@ -55,12 +55,12 @@ test('writing excludes the publish-only Xiaohongshu action', () => {
     assert.match(mainSource, /getCustomPromptsService\(\)\.getEnabled\(\)\s*\.filter\(prompt => prompt\.automationAction !== 'xiaohongshu-format-publish'\)/);
 });
 
-test('sidebar exposes an AI chat tab with backend chips, quick asks and message log', () => {
+test('sidebar exposes an AI chat tab with backend chips, agent/group switchers and message log', () => {
     assert.match(mainSource, /id: 'ai'/);
     assert.match(mainSource, /renderChat\(panel\)/);
     assert.match(mainSource, /ai-workbench-chat-log/);
     assert.match(mainSource, /ai-workbench-chat-pop/);
-    assert.match(mainSource, /quick-ask/);
+    assert.match(mainSource, /activeChainGroup/);
     assert.match(mainSource, /sess\.messages = \[\]/);
     assert.match(styles, /\.ai-workbench-chat-log/);
     assert.match(styles, /\.bar-btn/);

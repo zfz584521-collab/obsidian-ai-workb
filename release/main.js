@@ -354,7 +354,11 @@ var DEFAULT_SETTINGS = {
   categoryOrder: [],
   builtInOrder: [],
   hiddenBuiltinActions: [],
-  builtinActionOverrides: {}
+  builtinActionOverrides: {},
+  agents: [],
+  activeAgent: "",
+  chainGroups: [],
+  activeChainGroup: ""
 };
 var BUILTIN_PROMPTS = {
   summarize: `\u8BF7\u4E3A\u4EE5\u4E0B\u7B14\u8BB0\u5185\u5BB9\u751F\u6210\u4E00\u4E2A\u7B80\u6D01\u7684\u603B\u7ED3\u3002
@@ -1500,10 +1504,11 @@ function requestText(settings, system, input, fetchFn, testing = false) {
     } else {
       const supportsLegacyParams = !/^(gpt-5|o[1-9])/.test(model);
       const usesFixedSampling = /^(kimi-|moonshot-)/.test(model) || /\/kimi-/i.test(model);
+      const samplingTemperature = typeof settings.temperature === "number" ? settings.temperature : DEFAULT_TEMPERATURE;
       data = await http.json(apiRoute(endpoint, "/chat/completions"), requestHeaders(settings), {
         model,
         messages: messages2,
-        ...supportsLegacyParams ? { max_tokens: maxTokens, ...!usesFixedSampling ? { temperature: DEFAULT_TEMPERATURE } : {} } : { max_completion_tokens: maxTokens },
+        ...supportsLegacyParams ? { max_tokens: maxTokens, ...!usesFixedSampling ? { temperature: samplingTemperature } : {} } : { max_completion_tokens: maxTokens },
         ...model.startsWith("deepseek-") && !["deepseek-chat", "deepseek-reasoner"].includes(model) ? { thinking: { type: "disabled" } } : {}
       });
       content = pickCompatibleText((_b = (_a = data == null ? void 0 : data.choices) == null ? void 0 : _a[0]) == null ? void 0 : _b.message) || ((_d = (_c = data == null ? void 0 : data.choices) == null ? void 0 : _c[0]) == null ? void 0 : _d.text) || (data == null ? void 0 : data.output_text) || pickCompatibleText(data == null ? void 0 : data.message) || collectText(data == null ? void 0 : data.content, "text");
@@ -1616,11 +1621,12 @@ function requestTextStream(settings, system, input, fetchFn, onChunk, testing = 
     } else {
       const supportsLegacyParams = !/^(gpt-5|o[1-9])/.test(model);
       const usesFixedSampling = /^(kimi-|moonshot-)/.test(model) || /\/kimi-/i.test(model);
+      const samplingTemperature = typeof settings.temperature === "number" ? settings.temperature : DEFAULT_TEMPERATURE;
       await http.stream(apiRoute(endpoint, "/chat/completions"), requestHeaders(settings), {
         model,
         messages: messages2,
         stream: true,
-        ...supportsLegacyParams ? { max_tokens: maxTokens, ...!usesFixedSampling ? { temperature: DEFAULT_TEMPERATURE } : {} } : { max_completion_tokens: maxTokens },
+        ...supportsLegacyParams ? { max_tokens: maxTokens, ...!usesFixedSampling ? { temperature: samplingTemperature } : {} } : { max_completion_tokens: maxTokens },
         ...model.startsWith("deepseek-") && !["deepseek-chat", "deepseek-reasoner"].includes(model) ? { thinking: { type: "disabled" } } : {}
       }, handle, signal);
     }
@@ -1646,13 +1652,21 @@ var AIService = class _AIService {
   snapshot() {
     return new _AIService(this.settings, this.fetchFn);
   }
-  async chat(prompt, content) {
+  resolveSettings(options) {
+    return (options == null ? void 0 : options.temperature) != null ? { ...this.settings, temperature: options.temperature } : this.settings;
+  }
+  resolveSystem(options) {
     var _a;
-    const settings = this.settings;
+    return ((_a = options == null ? void 0 : options.system) == null ? void 0 : _a.trim()) || DEFAULT_SYSTEM_PROMPT;
+  }
+  async chat(prompt, content, options) {
+    var _a;
+    const settings = this.resolveSettings(options);
+    const system = this.resolveSystem(options);
     const input = prompt + "\n\n---\n\n\u4EE5\u4E0B\u662F\u7B14\u8BB0\u5185\u5BB9\uFF1A\n\n" + content;
     for (let attempt = 1; ; attempt++) {
       try {
-        return await requestText(settings, DEFAULT_SYSTEM_PROMPT, input, this.fetchFn);
+        return await requestText(settings, system, input, this.fetchFn);
       } catch (error) {
         const transient = error instanceof ModelRequestError && (error.code === "rate" || error.code === "timeout" || error.code === "network" || ((_a = error.status) != null ? _a : 0) >= 500);
         if (attempt >= MAX_RETRY_ATTEMPTS || !transient) {
@@ -1663,14 +1677,15 @@ var AIService = class _AIService {
       }
     }
   }
-  async chatStream(prompt, content, onChunk, signal) {
+  async chatStream(prompt, content, onChunk, signal, options) {
     var _a;
-    const settings = this.settings;
+    const settings = this.resolveSettings(options);
+    const system = this.resolveSystem(options);
     const input = prompt + "\n\n---\n\n\u4EE5\u4E0B\u662F\u7B14\u8BB0\u5185\u5BB9\uFF1A\n\n" + content;
     let started = false;
     for (let attempt = 1; ; attempt++) {
       try {
-        return await requestTextStream(settings, DEFAULT_SYSTEM_PROMPT, input, this.fetchFn, (delta) => {
+        return await requestTextStream(settings, system, input, this.fetchFn, (delta) => {
           started = true;
           onChunk(delta);
         }, false, signal);
@@ -1815,6 +1830,379 @@ function syncActiveProfileToLegacy(settings) {
     size: (video == null ? void 0 : video.size) || MODEL_DEFAULTS.video.size,
     duration: (video == null ? void 0 : video.duration) || MODEL_DEFAULTS.video.duration
   };
+}
+
+// src/services/agents.ts
+var AGENT_CONTEXT_SCOPES = ["selection", "note", "note+selection", "none"];
+var AGENT_OUTPUT_MODES = ["append", "prepend", "newFile", "selection"];
+var DEFAULT_AGENT_ID = "agent-default";
+function agentUid() {
+  return "agent_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+}
+function blankAgent() {
+  const now = Date.now();
+  return {
+    id: agentUid(),
+    name: "",
+    description: "",
+    modelProfileId: "",
+    systemPrompt: "",
+    temperature: DEFAULT_TEMPERATURE,
+    contextScope: "note+selection",
+    outputMode: "append",
+    tools: [],
+    enabled: true,
+    createdAt: now,
+    updatedAt: now
+  };
+}
+function preset(id, name, description, systemPrompt, tools, contextScope, outputMode, temperature) {
+  const now = 0;
+  return {
+    id,
+    name,
+    description,
+    modelProfileId: "",
+    systemPrompt,
+    temperature,
+    contextScope,
+    outputMode,
+    tools,
+    enabled: true,
+    createdAt: now,
+    updatedAt: now
+  };
+}
+function defaultAssistantAgent() {
+  return {
+    ...blankAgent(),
+    id: DEFAULT_AGENT_ID,
+    name: "\u9ED8\u8BA4\u52A9\u624B",
+    description: "\u901A\u7528\u6587\u672C\u52A9\u624B\uFF0C\u8DDF\u968F\u5F53\u524D\u9ED8\u8BA4\u6587\u672C\u6A21\u578B\u4E0E\u9ED8\u8BA4\u63D0\u793A\u8BCD\u3002",
+    systemPrompt: DEFAULT_SYSTEM_PROMPT,
+    contextScope: "note+selection",
+    outputMode: "append",
+    createdAt: 0,
+    updatedAt: 0
+  };
+}
+function presetAgents() {
+  return [
+    preset(
+      "agent-topic",
+      "\u9009\u9898",
+      "\u7ED3\u5408\u5F53\u524D\u7B14\u8BB0\u4E0E\u76EE\u6807\u65B9\u5411\uFF0C\u8F93\u51FA\u9009\u9898\u89D2\u5EA6\u3001\u5907\u9009\u6807\u9898\u4E0E\u5207\u5165\u70B9\u3002",
+      "\u4F60\u662F\u9009\u9898\u7B56\u5212\u7F16\u8F91\u3002\u57FA\u4E8E\u7528\u6237\u63D0\u4F9B\u7684\u7B14\u8BB0\u4E0E\u7D20\u6750\uFF0C\u7ED9\u51FA 3-5 \u4E2A\u53EF\u843D\u5730\u7684\u9009\u9898\u65B9\u5411\uFF0C\u6BCF\u4E2A\u65B9\u5411\u9644\u4E00\u53E5\u5207\u5165\u89D2\u5EA6\u548C\u5907\u9009\u6807\u9898\uFF1B\u5224\u65AD\u4F9D\u636E\u8981\u7D27\u6263\u539F\u6587\uFF0C\u4E0D\u675C\u64B0\u4E8B\u5B9E\u3002",
+      ["summarize", "outline"],
+      "note+selection",
+      "newFile",
+      0.8
+    ),
+    preset(
+      "agent-write",
+      "\u5199\u4F5C",
+      "\u6309\u9009\u9898\u6210\u6587\uFF0C\u7406\u987A\u7ED3\u6784\u3001\u6DA6\u8272\u8BED\u53E5\uFF0C\u5220\u9664\u7A7A\u8BDD\u5957\u8BDD\u3002",
+      "\u4F60\u662F\u8D44\u6DF1\u64B0\u7A3F\u4EBA\u3002\u6309\u65E2\u5B9A\u9009\u9898\u6210\u6587\uFF0C\u6BB5\u843D\u5C42\u6B21\u6E05\u6670\uFF0C\u8BED\u53E5\u901A\u987A\u514B\u5236\uFF0C\u53BB\u9664\u673A\u68B0\u5957\u8BDD\u4E0E\u5197\u4F59\u4FEE\u9970\uFF1B\u4FDD\u7559\u539F\u6587\u4E8B\u5B9E\u4E0E\u6570\u636E\uFF0C\u4E0D\u5938\u5927\u3001\u4E0D\u675C\u64B0\u3002",
+      ["format", "mindmap"],
+      "note+selection",
+      "append",
+      0.7
+    ),
+    preset(
+      "agent-image",
+      "\u914D\u56FE",
+      "\u6309\u6B63\u6587\u8981\u70B9\u751F\u6210\u5C01\u9762\u4E0E\u6BB5\u843D\u914D\u56FE\uFF0C\u5E76\u6807\u6CE8\u56DE\u586B\u4F4D\u7F6E\u3002",
+      "\u4F60\u662F\u56FE\u6587\u7F16\u8F91\u3002\u901A\u8BFB\u6B63\u6587\uFF0C\u63D0\u70BC\u5C01\u9762\u56FE\u4E0E\u5404\u6BB5\u843D\u914D\u56FE\u7684\u753B\u9762\u8981\u70B9\uFF0C\u8F93\u51FA\u914D\u56FE\u4F4D\u7F6E\u3001\u753B\u9762\u63CF\u8FF0\u4E0E\u7ED8\u56FE\u63D0\u793A\u8BCD\uFF1B\u63CF\u8FF0\u5177\u4F53\u5230\u4E3B\u4F53\u3001\u573A\u666F\u3001\u8272\u8C03\u4E0E\u98CE\u683C\u3002",
+      ["wechat-insert-images"],
+      "note",
+      "newFile",
+      0.7
+    ),
+    preset(
+      "agent-video",
+      "\u89C6\u9891\u751F\u6210",
+      "\u6309\u5206\u955C\u9010\u6BB5\u751F\u6210\u53E3\u64AD\u4E0E\u753B\u9762\u7247\u6BB5\uFF0C\u5E76\u5408\u6210\u4E3A\u957F\u89C6\u9891\u3002",
+      "\u4F60\u662F\u77ED\u89C6\u9891\u5BFC\u6F14\u3002\u628A\u6B63\u6587\u62C6\u6210\u8FDE\u8D2F\u5206\u955C\uFF0C\u9010\u6BB5\u7ED9\u51FA\u53E3\u64AD\u6587\u6848\u4E0E\u753B\u9762\u5EFA\u8BAE\uFF0C\u63A7\u5236\u5355\u6BB5\u65F6\u957F\u4E0E\u8282\u594F\uFF1B\u53E3\u64AD\u53E3\u8BED\u5316\u3001\u77ED\u53E5\u4E3A\u4E3B\uFF0C\u9002\u5408\u6717\u8BFB\u3002",
+      ["generate-short-video", "merge-short-video", "generate-digital-human"],
+      "note",
+      "newFile",
+      0.7
+    ),
+    preset(
+      "agent-publish",
+      "\u53D1\u5E03",
+      "\u6E05\u6D17\u6B63\u6587\u3001\u6574\u7406\u5A92\u4F53\u6E05\u5355\uFF0C\u6309\u5E73\u53F0\u81EA\u9002\u5E94\u6392\u7248\u5E76\u63A8\u9001\u8349\u7A3F\u3002",
+      "\u4F60\u662F\u53D1\u5E03\u7F16\u8F91\u3002\u6E05\u6D17\u6B63\u6587\u683C\u5F0F\uFF0C\u6838\u5BF9\u6807\u9898\u3001\u5C01\u9762\u4E0E\u5A92\u4F53\u6E05\u5355\uFF0C\u6309\u76EE\u6807\u5E73\u53F0\u7684\u6392\u7248\u89C4\u8303\u6574\u7406\u6210\u53EF\u53D1\u5E03\u8349\u7A3F\uFF1B\u4E0D\u6539\u52A8\u6838\u5FC3\u89C2\u70B9\u4E0E\u4E8B\u5B9E\u3002",
+      ["xiaohongshu-format"],
+      "note",
+      "newFile",
+      0.6
+    )
+  ];
+}
+function sanitizeAgent(raw, fallbackNow) {
+  if (!raw || typeof raw !== "object")
+    return null;
+  const r = raw;
+  if (typeof r.id !== "string" || !r.id)
+    return null;
+  const scope = AGENT_CONTEXT_SCOPES.includes(r.contextScope) ? r.contextScope : "note+selection";
+  const outputMode = AGENT_OUTPUT_MODES.includes(r.outputMode) ? r.outputMode : "append";
+  const temperature = typeof r.temperature === "number" && Number.isFinite(r.temperature) ? Math.min(2, Math.max(0, r.temperature)) : DEFAULT_TEMPERATURE;
+  return {
+    id: r.id,
+    name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : "\u672A\u547D\u540D\u667A\u80FD\u4F53",
+    description: typeof r.description === "string" ? r.description : "",
+    modelProfileId: typeof r.modelProfileId === "string" ? r.modelProfileId : "",
+    systemPrompt: typeof r.systemPrompt === "string" ? r.systemPrompt : "",
+    temperature,
+    contextScope: scope,
+    outputMode,
+    tools: Array.isArray(r.tools) ? r.tools.filter((t2) => typeof t2 === "string") : [],
+    enabled: r.enabled !== false,
+    createdAt: typeof r.createdAt === "number" ? r.createdAt : fallbackNow,
+    updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : fallbackNow
+  };
+}
+function migrateAgentSettings(settings, saved) {
+  var _a, _b, _c, _d;
+  const fallbackNow = Date.now();
+  if (!saved || !Array.isArray(saved.agents)) {
+    settings.agents = [defaultAssistantAgent(), ...presetAgents()];
+    settings.activeAgent = DEFAULT_AGENT_ID;
+    return;
+  }
+  const agents = saved.agents.map((item) => sanitizeAgent(item, fallbackNow)).filter((a) => Boolean(a));
+  settings.agents = agents;
+  settings.activeAgent = (_d = (_c = (_a = resolveAgent(agents, typeof saved.activeAgent === "string" ? saved.activeAgent : "")) == null ? void 0 : _a.id) != null ? _c : (_b = agents[0]) == null ? void 0 : _b.id) != null ? _d : "";
+}
+function getAgent(agents, id) {
+  return agents.find((a) => a.id === id);
+}
+function resolveAgent(agents, activeId) {
+  var _a;
+  const selected = getAgent(agents, activeId);
+  if (selected && selected.enabled)
+    return selected;
+  return (_a = agents.find((a) => a.enabled)) != null ? _a : agents[0];
+}
+function enabledAgents(agents) {
+  return agents.filter((a) => a.enabled);
+}
+function buildAgentChain(agents) {
+  return enabledAgents(agents);
+}
+function agentModelProfile(agent, profiles) {
+  if (!agent.modelProfileId)
+    return void 0;
+  return profiles.find((p) => p.kind === "chat" && p.id === agent.modelProfileId);
+}
+function addAgent(settings, draft) {
+  var _a;
+  const now = Date.now();
+  const agent = {
+    ...blankAgent(),
+    ...draft,
+    id: agentUid(),
+    tools: Array.isArray(draft.tools) ? [...draft.tools] : [],
+    enabled: (_a = draft.enabled) != null ? _a : true,
+    createdAt: now,
+    updatedAt: now
+  };
+  settings.agents.push(agent);
+  if (!settings.activeAgent)
+    settings.activeAgent = agent.id;
+  return agent;
+}
+function updateAgent(settings, id, updates) {
+  const index = settings.agents.findIndex((a) => a.id === id);
+  if (index === -1)
+    return null;
+  const next = {
+    ...settings.agents[index],
+    ...updates,
+    id,
+    updatedAt: Date.now()
+  };
+  settings.agents[index] = next;
+  return next;
+}
+function duplicateAgent(settings, id) {
+  const source = getAgent(settings.agents, id);
+  if (!source)
+    return null;
+  const now = Date.now();
+  const copy = {
+    ...JSON.parse(JSON.stringify(source)),
+    id: agentUid(),
+    name: source.name + " \u526F\u672C",
+    tools: [...source.tools],
+    enabled: true,
+    createdAt: now,
+    updatedAt: now
+  };
+  const index = settings.agents.findIndex((a) => a.id === id);
+  settings.agents.splice(index + 1, 0, copy);
+  return copy;
+}
+function removeAgent(settings, id) {
+  var _a, _b;
+  const index = settings.agents.findIndex((a) => a.id === id);
+  if (index === -1)
+    return false;
+  settings.agents.splice(index, 1);
+  if (settings.activeAgent === id) {
+    settings.activeAgent = (_b = (_a = resolveAgent(settings.agents, "")) == null ? void 0 : _a.id) != null ? _b : "";
+  }
+  return true;
+}
+function toggleAgent(settings, id, enabled) {
+  const agent = getAgent(settings.agents, id);
+  if (!agent)
+    return;
+  agent.enabled = enabled;
+  agent.updatedAt = Date.now();
+}
+function moveAgent(settings, id, delta) {
+  const index = settings.agents.findIndex((a) => a.id === id);
+  const target = index + delta;
+  if (index === -1 || target < 0 || target >= settings.agents.length)
+    return;
+  const [item] = settings.agents.splice(index, 1);
+  settings.agents.splice(target, 0, item);
+}
+var DEFAULT_GROUP_ID = "group-default";
+function groupUid() {
+  return "group_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+}
+function dedupeIds(ids) {
+  return [...new Set(ids)];
+}
+function sanitizeGroup(raw, agents, fallbackNow) {
+  if (!raw || typeof raw !== "object")
+    return null;
+  const r = raw;
+  if (typeof r.id !== "string" || !r.id)
+    return null;
+  const known = new Set(agents.map((a) => a.id));
+  const agentIds = Array.isArray(r.agentIds) ? dedupeIds(r.agentIds.filter((id) => typeof id === "string" && known.has(id))) : [];
+  return {
+    id: r.id,
+    name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : "\u672A\u547D\u540D\u7F16\u6392\u7EC4",
+    description: typeof r.description === "string" ? r.description : "",
+    agentIds,
+    enabled: r.enabled !== false,
+    createdAt: typeof r.createdAt === "number" ? r.createdAt : fallbackNow,
+    updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : fallbackNow
+  };
+}
+function migrateChainGroups(settings, saved) {
+  var _a, _b, _c, _d;
+  const fallbackNow = Date.now();
+  if (!saved || !Array.isArray(saved.chainGroups)) {
+    settings.chainGroups = [{
+      id: DEFAULT_GROUP_ID,
+      name: "\u9ED8\u8BA4\u7F16\u6392",
+      description: "\u6309\u9ED8\u8BA4\u987A\u5E8F\u4E32\u8054\u5168\u90E8\u542F\u7528\u667A\u80FD\u4F53\u3002",
+      agentIds: settings.agents.filter((a) => a.enabled).map((a) => a.id),
+      enabled: true,
+      createdAt: 0,
+      updatedAt: 0
+    }];
+    settings.activeChainGroup = DEFAULT_GROUP_ID;
+    return;
+  }
+  const groups = saved.chainGroups.map((item) => sanitizeGroup(item, settings.agents, fallbackNow)).filter((g) => Boolean(g));
+  settings.chainGroups = groups;
+  settings.activeChainGroup = (_d = (_c = (_a = resolveGroup(groups, typeof saved.activeChainGroup === "string" ? saved.activeChainGroup : "")) == null ? void 0 : _a.id) != null ? _c : (_b = groups[0]) == null ? void 0 : _b.id) != null ? _d : "";
+}
+function getGroup(groups, id) {
+  return groups.find((g) => g.id === id);
+}
+function resolveGroup(groups, activeId) {
+  var _a;
+  const selected = getGroup(groups, activeId);
+  if (selected && selected.enabled)
+    return selected;
+  return (_a = groups.find((g) => g.enabled)) != null ? _a : groups[0];
+}
+function groupNodes(group, agents) {
+  return group.agentIds.map((id) => agents.find((a) => a.id === id)).filter((a) => Boolean(a && a.enabled));
+}
+function addChainGroup(settings, draft) {
+  var _a, _b, _c, _d, _e;
+  const now = Date.now();
+  const group = {
+    id: groupUid(),
+    name: (_b = (_a = draft.name) == null ? void 0 : _a.trim()) != null ? _b : "",
+    description: (_d = (_c = draft.description) == null ? void 0 : _c.trim()) != null ? _d : "",
+    agentIds: Array.isArray(draft.agentIds) ? dedupeIds(draft.agentIds) : [],
+    enabled: (_e = draft.enabled) != null ? _e : true,
+    createdAt: now,
+    updatedAt: now
+  };
+  settings.chainGroups.push(group);
+  if (!settings.activeChainGroup)
+    settings.activeChainGroup = group.id;
+  return group;
+}
+function updateChainGroup(settings, id, updates) {
+  const index = settings.chainGroups.findIndex((g) => g.id === id);
+  if (index === -1)
+    return null;
+  const next = {
+    ...settings.chainGroups[index],
+    ...updates,
+    id,
+    agentIds: updates.agentIds ? dedupeIds(updates.agentIds) : settings.chainGroups[index].agentIds,
+    updatedAt: Date.now()
+  };
+  settings.chainGroups[index] = next;
+  return next;
+}
+function duplicateChainGroup(settings, id) {
+  const source = getGroup(settings.chainGroups, id);
+  if (!source)
+    return null;
+  const now = Date.now();
+  const copy = {
+    ...JSON.parse(JSON.stringify(source)),
+    id: groupUid(),
+    name: source.name + " \u526F\u672C",
+    agentIds: [...source.agentIds],
+    enabled: true,
+    createdAt: now,
+    updatedAt: now
+  };
+  const index = settings.chainGroups.findIndex((g) => g.id === id);
+  settings.chainGroups.splice(index + 1, 0, copy);
+  return copy;
+}
+function removeChainGroup(settings, id) {
+  var _a, _b;
+  const index = settings.chainGroups.findIndex((g) => g.id === id);
+  if (index === -1)
+    return false;
+  settings.chainGroups.splice(index, 1);
+  if (settings.activeChainGroup === id) {
+    settings.activeChainGroup = (_b = (_a = resolveGroup(settings.chainGroups, "")) == null ? void 0 : _a.id) != null ? _b : "";
+  }
+  return true;
+}
+function toggleChainGroup(settings, id, enabled) {
+  const group = getGroup(settings.chainGroups, id);
+  if (!group)
+    return;
+  group.enabled = enabled;
+  group.updatedAt = Date.now();
+}
+function moveChainGroup(settings, id, delta) {
+  const index = settings.chainGroups.findIndex((g) => g.id === id);
+  const target = index + delta;
+  if (index === -1 || target < 0 || target >= settings.chainGroups.length)
+    return;
+  const [item] = settings.chainGroups.splice(index, 1);
+  settings.chainGroups.splice(target, 0, item);
 }
 
 // src/services/backup.ts
@@ -4020,7 +4408,12 @@ var ActionHandler = class {
     try {
       const prompt = this.getPrompt(actionType, customPrompt);
       const content = context.isSelection && context.selectedText ? context.selectedText : context.selectedText || context.noteContent;
-      const response = await this.aiService.chat(prompt, content);
+      const agent = context.agentId ? getAgent(this.settings.agents, context.agentId) : void 0;
+      if (agent) {
+        const profile = agentModelProfile(agent, this.settings.profiles);
+        this.aiService.updateSettings({ ...modelConnection(profile, "chat"), temperature: agent.temperature });
+      }
+      const response = await this.aiService.chat(prompt, content, agent ? { system: agent.systemPrompt, temperature: agent.temperature } : void 0);
       if (!response.success || !response.content) {
         return {
           success: false,
@@ -5185,11 +5578,11 @@ function dashscopeEndpoint(service, region, workspace) {
 function filterModelPresets(kind, query) {
   const words = query.trim().toLowerCase().split(/\s+/);
   return modelCatalog[kind].filter(
-    (preset) => words.every((word) => (preset.label + " " + preset.provider + " " + preset.model).toLowerCase().includes(word))
+    (preset2) => words.every((word) => (preset2.label + " " + preset2.provider + " " + preset2.model).toLowerCase().includes(word))
   );
 }
 function selectedPreset(kind, provider, model, protocol) {
-  return modelCatalog[kind].find((preset) => preset.provider === provider && preset.model === model && preset.protocol === protocol);
+  return modelCatalog[kind].find((preset2) => preset2.provider === provider && preset2.model === model && preset2.protocol === protocol);
 }
 
 // src/services/model-test.ts
@@ -5205,8 +5598,8 @@ var ModelTester = class {
       return;
     const connection = modelConnection(profile, profile.kind);
     validateConnection(connection);
-    const preset = selectedPreset(profile.kind, profile.provider, profile.model, profile.protocol);
-    const duration = profile.kind === "video" ? (_a = preset == null ? void 0 : preset.minimumDuration) != null ? _a : profile.duration : void 0;
+    const preset2 = selectedPreset(profile.kind, profile.provider, profile.model, profile.protocol);
+    const duration = profile.kind === "video" ? (_a = preset2 == null ? void 0 : preset2.minimumDuration) != null ? _a : profile.duration : void 0;
     if (profile.kind !== "chat" && !confirm(duration))
       return;
     this.pending.add(profile.id);
@@ -5444,10 +5837,10 @@ var ProfileModal = class extends import_obsidian10.Modal {
       const presets = filterModelPresets(profile.kind, search.value);
       if (!presets.length)
         results.createEl("p", { text: ui("\u6CA1\u6709\u5339\u914D\u7684\u6A21\u578B\u3002", "No matching models.") });
-      for (const preset of presets) {
-        results.createEl("button", { text: preset.label, attr: { title: preset.model } }).onclick = () => {
+      for (const preset2 of presets) {
+        results.createEl("button", { text: preset2.label, attr: { title: preset2.model } }).onclick = () => {
           var _a2;
-          this.applyPreset(preset);
+          this.applyPreset(preset2);
           this.render();
           (_a2 = contentEl.querySelector("input[type=password]")) == null ? void 0 : _a2.focus();
         };
@@ -5552,46 +5945,46 @@ var ProfileModal = class extends import_obsidian10.Modal {
         save.disabled = false;
     };
   }
-  applyPreset(preset) {
+  applyPreset(preset2) {
     const profile = this.profile;
-    if (publicEndpoint(profile.endpoint) !== publicEndpoint(preset.endpoint)) {
+    if (publicEndpoint(profile.endpoint) !== publicEndpoint(preset2.endpoint)) {
       profile.apiKey = "";
       this.headersText = "{}";
     }
-    this.activePreset = preset;
+    this.activePreset = preset2;
     Object.assign(profile, {
-      provider: preset.provider,
-      protocol: preset.protocol,
-      endpoint: preset.endpoint,
-      model: preset.model,
-      name: preset.label,
-      size: preset.size,
-      duration: preset.duration
+      provider: preset2.provider,
+      protocol: preset2.protocol,
+      endpoint: preset2.endpoint,
+      model: preset2.model,
+      name: preset2.label,
+      size: preset2.size,
+      duration: preset2.duration
     });
   }
   renderPresetDetails() {
     var _a, _b;
     const details = this.presetMeta;
-    const preset = this.activePreset;
+    const preset2 = this.activePreset;
     if (!details)
       return;
     details.empty();
-    if (!preset)
+    if (!preset2)
       return;
-    details.createEl("span", { text: preset.label });
+    details.createEl("span", { text: preset2.label });
     details.createEl("a", {
       text: ui("\u5B98\u65B9\u6587\u6863", "API documentation"),
-      attr: { href: preset.docs, target: "_blank", rel: "noopener noreferrer" }
+      attr: { href: preset2.docs, target: "_blank", rel: "noopener noreferrer" }
     });
-    if (preset.endpoint.includes("volces.com")) {
+    if (preset2.endpoint.includes("volces.com")) {
       details.createEl("p", { cls: "setting-item-description", text: ui(
         "\u4F7F\u7528\u706B\u5C71\u65B9\u821F\u4E13\u5C5E\u63A5\u5165\u70B9\u65F6\uFF0C\u53EF\u5728\u63A5\u53E3\u53C2\u6570\u7684\u300C\u6A21\u578B ID\u300D\u586B\u5199 Endpoint ID\u3002",
         "For a dedicated Volcengine endpoint, enter its Endpoint ID in the Model ID field."
       ) });
     }
-    if (!preset.dashscope)
+    if (!preset2.dashscope)
       return;
-    const service = preset.dashscope;
+    const service = preset2.dashscope;
     let region = this.profile.endpoint.includes("southeast") || this.profile.endpoint.includes("intl") ? dashscopeRegions[1].id : dashscopeRegions[0].id;
     let workspace = (_b = (_a = /^https:\/\/([^./]+)\.[^.]+\.maas\.aliyuncs\.com/.exec(this.profile.endpoint)) == null ? void 0 : _a[1]) != null ? _b : "";
     const update = () => {
@@ -5795,7 +6188,7 @@ var ModelTestPreview = class {
 };
 
 // src/settings.ts
-var WorkbenchSettingTab = class extends import_obsidian11.PluginSettingTab {
+var _WorkbenchSettingTab = class _WorkbenchSettingTab extends import_obsidian11.PluginSettingTab {
   constructor(app, plugin, fetchFn) {
     super(app, plugin);
     this.section = "models";
@@ -5818,12 +6211,14 @@ var WorkbenchSettingTab = class extends import_obsidian11.PluginSettingTab {
     containerEl.addClass("ai-workbench-settings");
     renderTabs(containerEl, ui("\u5DE5\u4F5C\u53F0\u8BBE\u7F6E", "Workbench settings"), [
       { id: "models", label: ui("\u6A21\u578B", "Models") },
+      { id: "agents", label: ui("\u667A\u80FD\u4F53", "Agents") },
       { id: "templates", label: ui("\u6A21\u677F\u4E0E\u8F93\u51FA", "Templates & output") },
       { id: "publishing", label: t("settings.publishingPlatforms") },
       { id: "general", label: ui("\u901A\u7528\u4E0E\u7EF4\u62A4", "General & maintenance") }
     ], this.section, (section, panel) => {
       const help = {
         models: ["\u4E09\u7C7B\u6A21\u578B\u5404\u81EA\u8BBE\u7F6E\u9ED8\u8BA4\u6863\u6848\u3002\u6DFB\u52A0\u5E76\u4FDD\u5B58\u540E\u9009\u62E9\u8BBE\u4E3A\u9ED8\u8BA4\u3002API Key \u5E94\u4E0E\u5730\u5740\u6240\u5C5E\u670D\u52A1\u5546\u4E00\u81F4\u3002", "Select a default profile for each model type. Add, save and make default. The API key must belong to the endpoint provider."],
+        agents: ["\u4F1A\u8BDD\u5386\u53F2\u5728\u6240\u6709\u667A\u80FD\u4F53\u95F4\u5171\u4EAB\uFF0C\u5207\u6362\u53EA\u6362\u7ED1\u5B9A\u6A21\u578B\u4E0E\u4EBA\u8BBE\u3002\u7F16\u6392\u7EC4\u6309\u573A\u666F\u62C6\u5206\uFF0C\u7EC4\u5185\u8282\u70B9\u6309\u987A\u5E8F\u4E32\u8054\uFF1B\u505C\u7528\u8282\u70B9\u4E0E\u672A\u6302\u8F7D\u52A8\u4F5C\u4E0D\u53C2\u4E0E\u8FD0\u884C\u3002", "Conversations are shared across agents; switching only changes the bound model and persona. Chain groups split scenarios; nodes run in order. Disabled nodes and unmounted actions are skipped."],
         templates: ["\u6A21\u677F\u586B\u5199\u4EFB\u52A1\u540D\u79F0\u548C\u6307\u4EE4\uFF0C\u8F93\u51FA\u65B9\u5F0F\u51B3\u5B9A\u8FFD\u52A0\u3001\u66FF\u6362\u6216\u65B0\u5EFA\u7B14\u8BB0\u3002\u5BFC\u5165\u65F6\u586B\u5199\u672C\u63D2\u4EF6\u5BFC\u51FA\u7684\u6A21\u677F JSON\u3002", "Set a task name and instructions. Output mode controls appending, replacing or creating notes. Import accepts exported template JSON."],
         publishing: ["\u914D\u7F6E\u5E76\u542F\u7528\u76EE\u6807\u5E73\u53F0\uFF0C\u518D\u4ECE\u4FA7\u680F\u53D1\u5E03\u9875\u7F16\u8F91\u548C\u63D0\u4EA4\u8349\u7A3F\u3002\u5B98\u65B9\u63A5\u53E3\u4F7F\u7528\u5E73\u53F0\u51ED\u636E\uFF0CWebhook \u4F7F\u7528\u81EA\u5DF1\u7684\u4E2D\u8F6C\u5730\u5740\u548C\u9274\u6743\u3002", "Configure and enable platforms, then edit and submit drafts in Publish. Official APIs use platform credentials; webhooks use your gateway URL and authentication."],
         general: ["\u8BBE\u7F6E\u8BED\u8A00\u3001\u5FEB\u6377\u952E\u3001\u53F3\u952E\u83DC\u5355\u548C\u5907\u4EFD\u3002\u5FEB\u6377\u952E\u9009\u62E9\u64CD\u4F5C\u3001\u6309\u952E\u53CA\u4FEE\u9970\u952E\u3002\u5907\u4EFD\u7BA1\u7406\u53EF\u6062\u590D\u7B14\u8BB0\u4FEE\u6539\u3002", "Configure language, shortcuts, context menus and backups. Shortcuts require an action, key and modifiers. Backup management restores note changes."]
@@ -5833,6 +6228,8 @@ var WorkbenchSettingTab = class extends import_obsidian11.PluginSettingTab {
       this.modelSettings.clearPreviews();
       if (section === "models")
         this.renderModelTabs(panel);
+      if (section === "agents")
+        this.renderAgentSection(panel);
       if (section === "templates")
         this.renderTemplates(panel);
       if (section === "publishing")
@@ -5889,6 +6286,201 @@ var WorkbenchSettingTab = class extends import_obsidian11.PluginSettingTab {
       avatar.defaultVoiceId = value.trim();
       await this.plugin.saveSettings();
     }));
+  }
+  agentModelLabel(agent) {
+    var _a;
+    const bound = agentModelProfile(agent, this.plugin.settings.profiles);
+    if (bound)
+      return ((_a = bound.name) == null ? void 0 : _a.trim()) || bound.model || bound.id;
+    const active = activeModel(this.plugin.settings, "chat");
+    return active ? active.model || active.name || active.id : ui("\u8DDF\u968F\u9ED8\u8BA4\u6587\u672C\u6A21\u578B", "Follow default text model");
+  }
+  agentToolLabel(tool) {
+    var _a, _b;
+    if (tool.startsWith("custom:")) {
+      const prompt = this.plugin.getCustomPromptsService().getById(tool.slice(7));
+      return (_a = prompt == null ? void 0 : prompt.name) != null ? _a : tool;
+    }
+    return (_b = _WorkbenchSettingTab.BUILTIN_TOOL_LABELS[tool]) != null ? _b : tool;
+  }
+  renderAgentSection(containerEl) {
+    this.renderChainGroups(containerEl);
+    this.renderAgentList(containerEl);
+  }
+  renderChainGroups(containerEl) {
+    containerEl.createEl("h2", { text: ui("\u7F16\u6392\u7EC4", "Chain groups") });
+    containerEl.createEl("p", {
+      cls: "muted",
+      text: ui(
+        "\u6309\u573A\u666F\u62C6\u5206\u7F16\u6392\u7EC4\uFF0C\u5982\u516C\u4F17\u53F7\u3001\u670B\u53CB\u5708\u3001\u77ED\u89C6\u9891\uFF1B\u7EC4\u5185\u8282\u70B9\u6309\u987A\u5E8F\u4E32\u8054\uFF0C\u4E0A\u4E00\u8282\u70B9\u4EA7\u51FA\u4F5C\u4E3A\u4E0B\u4E00\u8282\u70B9\u8F93\u5165\u3002",
+        "Group agents by scenario (article, moments, short video). Nodes run in order; each output feeds the next."
+      )
+    });
+    new import_obsidian11.Setting(containerEl).setName(ui("\u65B0\u5EFA\u7F16\u6392\u7EC4", "New chain group")).setDesc(ui("\u521B\u5EFA\u4E00\u7EC4\u6709\u5E8F\u7684\u667A\u80FD\u4F53\u7F16\u6392\u3002", "Create an ordered agent chain.")).addButton((btn) => btn.setButtonText(t("common.create")).onClick(() => {
+      new ChainGroupModal(this.app, async (draft) => {
+        addChainGroup(this.plugin.settings, draft);
+        await this.plugin.saveSettings();
+        this.display();
+      }, void 0, this.plugin.settings.agents).open();
+    }));
+    const groupList = containerEl.createDiv({ cls: "ai-workbench-agent-list" });
+    const groups = this.plugin.settings.chainGroups;
+    if (groups.length === 0) {
+      groupList.createEl("p", { cls: "muted", text: ui("\u6682\u65E0\u7F16\u6392\u7EC4", "No chain group yet") });
+    }
+    groups.forEach((group, index) => {
+      var _a;
+      const item = groupList.createDiv({ cls: "ai-workbench-agent-item" });
+      if (!group.enabled)
+        item.addClass("is-disabled");
+      const info = item.createDiv({ cls: "agent-info" });
+      const titleRow = info.createDiv({ cls: "agent-title-row" });
+      titleRow.createEl("strong", { text: group.name });
+      titleRow.createSpan({ cls: "agent-model", text: ui("{n} \u4E2A\u8282\u70B9", "{n} nodes").replace("{n}", String(group.agentIds.length)) });
+      if (group.description)
+        info.createEl("p", { cls: "agent-desc", text: group.description });
+      if (group.agentIds.length > 0) {
+        const chips = info.createDiv({ cls: "agent-tools" });
+        for (const agentId of group.agentIds) {
+          const agent = this.plugin.settings.agents.find((a) => a.id === agentId);
+          chips.createEl("span", { cls: "agent-tool-chip", text: (_a = agent == null ? void 0 : agent.name) != null ? _a : agentId });
+        }
+      }
+      const ops = item.createDiv({ cls: "agent-ops" });
+      new import_obsidian11.Setting(ops).setName(group.enabled ? ui("\u5DF2\u542F\u7528", "Enabled") : ui("\u5DF2\u505C\u7528", "Disabled")).addToggle((toggle) => toggle.setValue(group.enabled).onChange(async (value) => {
+        toggleChainGroup(this.plugin.settings, group.id, value);
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+      const upBtn = ops.createEl("button", { cls: "ghost-btn", attr: { title: ui("\u4E0A\u79FB", "Move up") } });
+      (0, import_obsidian11.setIcon)(upBtn, "arrow-up");
+      upBtn.disabled = index === 0;
+      upBtn.onclick = async () => {
+        moveChainGroup(this.plugin.settings, group.id, -1);
+        await this.plugin.saveSettings();
+        this.display();
+      };
+      const downBtn = ops.createEl("button", { cls: "ghost-btn", attr: { title: ui("\u4E0B\u79FB", "Move down") } });
+      (0, import_obsidian11.setIcon)(downBtn, "arrow-down");
+      downBtn.disabled = index === groups.length - 1;
+      downBtn.onclick = async () => {
+        moveChainGroup(this.plugin.settings, group.id, 1);
+        await this.plugin.saveSettings();
+        this.display();
+      };
+      ops.createEl("button", { text: t("common.edit"), cls: "ghost-btn" }, (btn) => {
+        btn.addEventListener("click", () => {
+          new ChainGroupModal(this.app, async (draft) => {
+            updateChainGroup(this.plugin.settings, group.id, draft);
+            await this.plugin.saveSettings();
+            this.display();
+          }, group, this.plugin.settings.agents).open();
+        });
+      });
+      ops.createEl("button", { text: ui("\u590D\u5236", "Duplicate"), cls: "ghost-btn" }, (btn) => {
+        btn.addEventListener("click", async () => {
+          duplicateChainGroup(this.plugin.settings, group.id);
+          await this.plugin.saveSettings();
+          this.display();
+        });
+      });
+      ops.createEl("button", { text: t("common.delete"), cls: "mod-warning ghost-btn" }, (btn) => {
+        btn.addEventListener("click", async () => {
+          if (!window.confirm(ui("\u786E\u5B9A\u5220\u9664\u8BE5\u7F16\u6392\u7EC4\u5417\uFF1F", "Delete this chain group?")))
+            return;
+          removeChainGroup(this.plugin.settings, group.id);
+          await this.plugin.saveSettings();
+          this.display();
+        });
+      });
+    });
+  }
+  renderAgentList(containerEl) {
+    containerEl.createEl("h2", { text: ui("\u667A\u80FD\u4F53\u8282\u70B9", "Agent nodes") });
+    containerEl.createEl("p", {
+      cls: "muted",
+      text: ui(
+        "\u4F1A\u8BDD\u5386\u53F2\u5728\u6240\u6709\u667A\u80FD\u4F53\u95F4\u5171\u4EAB\uFF1B\u667A\u80FD\u4F53\u4F5C\u4E3A\u53EF\u590D\u7528\u8282\u70B9\uFF0C\u53EF\u88AB\u4EFB\u610F\u7F16\u6392\u7EC4\u6302\u8F7D\u3002",
+        "Conversations are shared across agents. Agents are reusable nodes that any chain group can mount."
+      )
+    });
+    new import_obsidian11.Setting(containerEl).setName(ui("\u65B0\u5EFA\u667A\u80FD\u4F53", "New agent")).setDesc(ui("\u521B\u5EFA\u72EC\u7ACB\u4EBA\u8BBE\u3001\u7ED1\u5B9A\u6A21\u578B\u4E0E\u590D\u7528\u52A8\u4F5C\u7684\u667A\u80FD\u4F53\u3002", "Create an agent with its own persona, model and reusable actions.")).addButton((btn) => btn.setButtonText(t("common.create")).onClick(() => {
+      new AgentModal(this.app, async (draft) => {
+        addAgent(this.plugin.settings, draft);
+        await this.plugin.saveSettings();
+        this.display();
+      }, void 0, this.plugin.settings.profiles, this.plugin.getCustomPromptsService().getAll()).open();
+    }));
+    const list = containerEl.createDiv({ cls: "ai-workbench-agent-list" });
+    const agents = this.plugin.settings.agents;
+    if (agents.length === 0) {
+      list.createEl("p", { cls: "muted", text: ui("\u6682\u65E0\u667A\u80FD\u4F53", "No agents yet") });
+      return;
+    }
+    agents.forEach((agent, index) => {
+      const item = list.createDiv({ cls: "ai-workbench-agent-item" });
+      if (!agent.enabled)
+        item.addClass("is-disabled");
+      const info = item.createDiv({ cls: "agent-info" });
+      const titleRow = info.createDiv({ cls: "agent-title-row" });
+      titleRow.createEl("strong", { text: agent.name });
+      titleRow.createSpan({ cls: "agent-model", text: this.agentModelLabel(agent) });
+      if (agent.description)
+        info.createEl("p", { cls: "agent-desc", text: agent.description });
+      if (agent.tools.length > 0) {
+        const chips = info.createDiv({ cls: "agent-tools" });
+        for (const tool of agent.tools) {
+          chips.createEl("span", { cls: "agent-tool-chip", text: this.agentToolLabel(tool) });
+        }
+      }
+      const ops = item.createDiv({ cls: "agent-ops" });
+      new import_obsidian11.Setting(ops).setName(agent.enabled ? ui("\u5DF2\u542F\u7528", "Enabled") : ui("\u5DF2\u505C\u7528", "Disabled")).addToggle((toggle) => toggle.setValue(agent.enabled).onChange(async (value) => {
+        toggleAgent(this.plugin.settings, agent.id, value);
+        await this.plugin.saveSettings();
+        this.display();
+      }));
+      const upBtn = ops.createEl("button", { cls: "ghost-btn", attr: { title: ui("\u4E0A\u79FB", "Move up") } });
+      (0, import_obsidian11.setIcon)(upBtn, "arrow-up");
+      upBtn.disabled = index === 0;
+      upBtn.onclick = async () => {
+        moveAgent(this.plugin.settings, agent.id, -1);
+        await this.plugin.saveSettings();
+        this.display();
+      };
+      const downBtn = ops.createEl("button", { cls: "ghost-btn", attr: { title: ui("\u4E0B\u79FB", "Move down") } });
+      (0, import_obsidian11.setIcon)(downBtn, "arrow-down");
+      downBtn.disabled = index === agents.length - 1;
+      downBtn.onclick = async () => {
+        moveAgent(this.plugin.settings, agent.id, 1);
+        await this.plugin.saveSettings();
+        this.display();
+      };
+      ops.createEl("button", { text: t("common.edit"), cls: "ghost-btn" }, (btn) => {
+        btn.addEventListener("click", () => {
+          new AgentModal(this.app, async (draft) => {
+            updateAgent(this.plugin.settings, agent.id, draft);
+            await this.plugin.saveSettings();
+            this.display();
+          }, agent, this.plugin.settings.profiles, this.plugin.getCustomPromptsService().getAll()).open();
+        });
+      });
+      ops.createEl("button", { text: ui("\u590D\u5236", "Duplicate"), cls: "ghost-btn" }, (btn) => {
+        btn.addEventListener("click", async () => {
+          duplicateAgent(this.plugin.settings, agent.id);
+          await this.plugin.saveSettings();
+          this.display();
+        });
+      });
+      ops.createEl("button", { text: t("common.delete"), cls: "mod-warning ghost-btn" }, (btn) => {
+        btn.addEventListener("click", async () => {
+          if (!window.confirm(ui("\u786E\u5B9A\u5220\u9664\u8BE5\u667A\u80FD\u4F53\u5417\uFF1F", "Delete this agent?")))
+            return;
+          removeAgent(this.plugin.settings, agent.id);
+          await this.plugin.saveSettings();
+          this.display();
+        });
+      });
+    });
   }
   renderTemplates(containerEl) {
     containerEl.createEl("h2", { text: t("settings.customPrompts") });
@@ -6162,6 +6754,20 @@ var WorkbenchSettingTab = class extends import_obsidian11.PluginSettingTab {
     }
   }
 };
+// ============ Agents ============
+_WorkbenchSettingTab.BUILTIN_TOOL_LABELS = {
+  summarize: "\u603B\u7ED3",
+  outline: "\u5927\u7EB2",
+  translate: "\u7FFB\u8BD1",
+  format: "\u683C\u5F0F\u5316",
+  mindmap: "\u601D\u7EF4\u5BFC\u56FE",
+  mermaid: "Mermaid \u601D\u7EF4\u5BFC\u56FE",
+  "wechat-insert-images": "\u516C\u4F17\u53F7\u914D\u56FE",
+  "generate-short-video": "\u751F\u6210\u77ED\u89C6\u9891\u7247\u6BB5",
+  "merge-short-video": "\u5408\u6210\u77ED\u89C6\u9891",
+  "generate-digital-human": "\u6570\u5B57\u4EBA\u53E3\u64AD"
+};
+var WorkbenchSettingTab = _WorkbenchSettingTab;
 var CustomPromptModal = class extends import_obsidian11.Modal {
   constructor(app, onSave, existingPrompt) {
     super(app);
@@ -6303,6 +6909,208 @@ var ShortcutModal = class extends import_obsidian11.Modal {
   onClose() {
     const { contentEl } = this;
     contentEl.empty();
+  }
+};
+var ChainGroupModal = class extends import_obsidian11.Modal {
+  constructor(app, onSave, existing, agents = []) {
+    super(app);
+    this.name = "";
+    this.description = "";
+    this.enabled = true;
+    this.agentIds = [];
+    this.onSave = onSave;
+    this.existing = existing;
+    this.agents = agents;
+    if (existing) {
+      this.name = existing.name;
+      this.description = existing.description;
+      this.enabled = existing.enabled;
+      this.agentIds = [...existing.agentIds];
+    }
+  }
+  agentName(id) {
+    var _a, _b;
+    return (_b = (_a = this.agents.find((a) => a.id === id)) == null ? void 0 : _a.name) != null ? _b : id;
+  }
+  renderNodes() {
+    this.nodeHost.empty();
+    this.agentIds.forEach((id, index) => {
+      const row = this.nodeHost.createDiv({ cls: "agent-tool-row" });
+      row.createSpan({ cls: "node-order", text: String(index + 1) });
+      row.createSpan({ cls: "node-name", text: this.agentName(id) });
+      const up = row.createEl("button", { cls: "ghost-btn", attr: { title: ui("\u4E0A\u79FB", "Move up") } });
+      (0, import_obsidian11.setIcon)(up, "arrow-up");
+      up.disabled = index === 0;
+      up.onclick = () => {
+        const target = index - 1;
+        [this.agentIds[index], this.agentIds[target]] = [this.agentIds[target], this.agentIds[index]];
+        this.renderNodes();
+      };
+      const down = row.createEl("button", { cls: "ghost-btn", attr: { title: ui("\u4E0B\u79FB", "Move down") } });
+      (0, import_obsidian11.setIcon)(down, "arrow-down");
+      down.disabled = index === this.agentIds.length - 1;
+      down.onclick = () => {
+        const target = index + 1;
+        [this.agentIds[index], this.agentIds[target]] = [this.agentIds[target], this.agentIds[index]];
+        this.renderNodes();
+      };
+      const remove = row.createEl("button", { cls: "mod-warning ghost-btn", text: ui("\u79FB\u9664", "Remove") });
+      remove.onclick = () => {
+        this.agentIds.splice(index, 1);
+        this.renderNodes();
+      };
+    });
+    this.pickSelect.empty();
+    const available = this.agents.filter((a) => !this.agentIds.includes(a.id));
+    if (available.length === 0) {
+      const opt = this.pickSelect.createEl("option", { value: "" });
+      opt.textContent = ui("\u65E0\u53EF\u9009\u667A\u80FD\u4F53", "No agent available");
+    } else {
+      for (const agent of available) {
+        const opt = this.pickSelect.createEl("option", { value: agent.id });
+        opt.textContent = agent.name;
+      }
+    }
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass("ai-workbench-modal");
+    contentEl.createEl("h3", { text: this.existing ? ui("\u7F16\u8F91\u7F16\u6392\u7EC4", "Edit chain group") : ui("\u65B0\u5EFA\u7F16\u6392\u7EC4", "New chain group") });
+    new import_obsidian11.Setting(contentEl).setName(ui("\u7F16\u6392\u7EC4\u540D\u79F0", "Group name")).addText((text) => text.setPlaceholder(ui("\u5982\uFF1A\u516C\u4F17\u53F7 / \u670B\u53CB\u5708 / \u77ED\u89C6\u9891", "e.g. Article / Moments / Short video")).setValue(this.name).onChange((value) => this.name = value));
+    new import_obsidian11.Setting(contentEl).setName(ui("\u7EC4\u8BF4\u660E", "Description")).setDesc(ui("\u4E00\u53E5\u8BDD\u8BF4\u660E\u8FD9\u7EC4\u7F16\u6392\u7684\u9002\u7528\u573A\u666F\u3002", "One-line summary of the scenario this group covers.")).addText((text) => text.setPlaceholder(ui("\u53EF\u9009", "Optional")).setValue(this.description).onChange((value) => this.description = value));
+    const pickRow = contentEl.createDiv({ cls: "agent-tools-host" });
+    pickRow.createEl("div", { cls: "setting-item-name", text: ui("\u7F16\u6392\u8282\u70B9", "Chain nodes") });
+    const pickLine = pickRow.createDiv({ cls: "chain-pick-line" });
+    this.pickSelect = pickLine.createEl("select");
+    const addBtn = pickLine.createEl("button", { text: ui("\u6DFB\u52A0\u8282\u70B9", "Add node") });
+    addBtn.onclick = () => {
+      const id = this.pickSelect.value;
+      if (id && !this.agentIds.includes(id)) {
+        this.agentIds.push(id);
+        this.renderNodes();
+      }
+    };
+    this.nodeHost = pickRow.createDiv({ cls: "chain-node-list" });
+    new import_obsidian11.Setting(contentEl).setName(ui("\u542F\u7528\u7F16\u6392\u7EC4", "Enable group")).setDesc(ui("\u505C\u7528\u540E\u4E0D\u663E\u793A\u5728\u5BF9\u8BDD\u7F16\u6392\u7EC4\u5217\u8868\uFF0C\u4E5F\u4E0D\u53C2\u4E0E\u8FD0\u884C\u3002", "Disabled groups are hidden from the selector and skipped.")).addToggle((toggle) => toggle.setValue(this.enabled).onChange((value) => this.enabled = value));
+    new import_obsidian11.Setting(contentEl).addButton((btn) => btn.setButtonText(t("common.cancel")).onClick(() => this.close())).addButton((btn) => btn.setButtonText(t("common.save")).setCta().onClick(() => {
+      if (!this.name.trim()) {
+        new import_obsidian11.Notice(t("validation.nameRequired"));
+        return;
+      }
+      this.onSave({
+        name: this.name.trim(),
+        description: this.description.trim(),
+        agentIds: [...this.agentIds],
+        enabled: this.enabled
+      });
+      this.close();
+    }));
+    this.renderNodes();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+var AGENT_BUILTIN_TOOLS = [
+  ["summarize", "\u603B\u7ED3"],
+  ["outline", "\u5927\u7EB2"],
+  ["translate", "\u7FFB\u8BD1"],
+  ["format", "\u683C\u5F0F\u5316"],
+  ["mindmap", "\u601D\u7EF4\u5BFC\u56FE"],
+  ["mermaid", "Mermaid \u601D\u7EF4\u5BFC\u56FE"],
+  ["wechat-insert-images", "\u516C\u4F17\u53F7\u914D\u56FE"],
+  ["generate-short-video", "\u751F\u6210\u77ED\u89C6\u9891\u7247\u6BB5"],
+  ["merge-short-video", "\u5408\u6210\u77ED\u89C6\u9891"],
+  ["generate-digital-human", "\u6570\u5B57\u4EBA\u53E3\u64AD"]
+];
+var AgentModal = class extends import_obsidian11.Modal {
+  constructor(app, onSave, existing, profiles = [], prompts = []) {
+    super(app);
+    this.name = "";
+    this.description = "";
+    this.modelProfileId = "";
+    this.systemPrompt = "";
+    this.temperature = 0.7;
+    this.contextScope = "note+selection";
+    this.outputMode = "append";
+    this.tools = /* @__PURE__ */ new Set();
+    this.enabled = true;
+    this.onSave = onSave;
+    this.existing = existing;
+    this.profiles = profiles;
+    this.prompts = prompts;
+    if (existing) {
+      this.name = existing.name;
+      this.description = existing.description;
+      this.modelProfileId = existing.modelProfileId;
+      this.systemPrompt = existing.systemPrompt;
+      this.temperature = existing.temperature;
+      this.contextScope = existing.contextScope;
+      this.outputMode = existing.outputMode;
+      this.tools = new Set(existing.tools);
+      this.enabled = existing.enabled;
+    }
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.addClass("ai-workbench-modal");
+    contentEl.createEl("h3", { text: this.existing ? ui("\u7F16\u8F91\u667A\u80FD\u4F53", "Edit agent") : ui("\u65B0\u5EFA\u667A\u80FD\u4F53", "New agent") });
+    new import_obsidian11.Setting(contentEl).setName(ui("\u667A\u80FD\u4F53\u540D\u79F0", "Agent name")).addText((text) => text.setPlaceholder(ui("\u5982\uFF1A\u5199\u4F5C", "e.g. Writer")).setValue(this.name).onChange((value) => this.name = value));
+    new import_obsidian11.Setting(contentEl).setName(ui("\u804C\u8D23\u63CF\u8FF0", "Description")).setDesc(ui("\u4E00\u53E5\u8BDD\u8BF4\u660E\u8BE5\u667A\u80FD\u4F53\u8D1F\u8D23\u4EC0\u4E48\u3002", "One-line summary of what this agent does.")).addText((text) => text.setPlaceholder(ui("\u53EF\u9009", "Optional")).setValue(this.description).onChange((value) => this.description = value));
+    new import_obsidian11.Setting(contentEl).setName(ui("\u7ED1\u5B9A\u6A21\u578B\u6863\u6848", "Model profile")).setDesc(ui("\u7559\u7A7A\u5219\u8DDF\u968F\u5F53\u524D\u9ED8\u8BA4\u6587\u672C\u6A21\u578B\u3002", "Leave empty to follow the default text model.")).addDropdown((dropdown) => {
+      var _a;
+      dropdown.addOption("", ui("\u8DDF\u968F\u9ED8\u8BA4\u6587\u672C\u6A21\u578B", "Follow default text model"));
+      for (const profile of this.profiles.filter((p) => p.kind === "chat")) {
+        dropdown.addOption(profile.id, ((_a = profile.name) == null ? void 0 : _a.trim()) || profile.model || profile.id);
+      }
+      dropdown.setValue(this.modelProfileId);
+      dropdown.onChange((value) => this.modelProfileId = value);
+    });
+    new import_obsidian11.Setting(contentEl).setName(ui("\u4EBA\u8BBE / \u804C\u8D23\u63D0\u793A\u8BCD", "System prompt")).setDesc(ui("\u4F5C\u4E3A\u7CFB\u7EDF\u63D0\u793A\u8BCD\u53D1\u7ED9\u6A21\u578B\uFF0C\u5B9A\u4E49\u53E3\u543B\u3001\u5206\u5DE5\u4E0E\u7EA6\u675F\u3002", "Sent as the system prompt; defines tone, role and constraints.")).addTextArea((text) => text.setPlaceholder(ui("\u4F60\u662F\u2026\u2026", "You are\u2026")).setValue(this.systemPrompt).onChange((value) => this.systemPrompt = value));
+    new import_obsidian11.Setting(contentEl).setName(ui("\u6E29\u5EA6", "Temperature")).setDesc(ui("\u8D8A\u9AD8\u8D8A\u53D1\u6563\uFF0C\u8D8A\u4F4E\u8D8A\u7A33\u5B9A\u3002", "Higher is more creative, lower is more focused.")).addSlider((slider) => slider.setLimits(0, 2, 0.1).setValue(this.temperature).setDynamicTooltip().onChange((value) => this.temperature = value));
+    new import_obsidian11.Setting(contentEl).setName(ui("\u4E0A\u4E0B\u6587\u8303\u56F4", "Context scope")).addDropdown((dropdown) => dropdown.addOption("selection", ui("\u4EC5\u9009\u533A", "Selection only")).addOption("note", ui("\u5F53\u524D\u7B14\u8BB0", "Current note")).addOption("note+selection", ui("\u7B14\u8BB0 + \u9009\u533A", "Note + selection")).addOption("none", ui("\u4E0D\u9644\u5E26\u4E0A\u4E0B\u6587", "No context")).setValue(this.contextScope).onChange((value) => this.contextScope = value));
+    new import_obsidian11.Setting(contentEl).setName(ui("\u9ED8\u8BA4\u8F93\u51FA\u65B9\u5F0F", "Default output mode")).addDropdown((dropdown) => dropdown.addOption("append", ui("\u8FFD\u52A0\u5230\u7B14\u8BB0", "Append to note")).addOption("prepend", ui("\u524D\u7F6E\u5230\u7B14\u8BB0", "Prepend to note")).addOption("newFile", ui("\u65B0\u5EFA\u6587\u4EF6", "New file")).addOption("selection", ui("\u66FF\u6362\u9009\u533A", "Replace selection")).setValue(this.outputMode).onChange((value) => this.outputMode = value));
+    const toolsHost = contentEl.createDiv({ cls: "agent-tools-host" });
+    toolsHost.createEl("div", { cls: "setting-item-name", text: ui("\u6302\u8F7D\u52A8\u4F5C", "Mounted actions") });
+    toolsHost.createEl("div", { cls: "setting-item-description", text: ui("\u5185\u7F6E\u52A8\u4F5C\u4E0E\u6A21\u677F\u53EF\u88AB\u4EFB\u610F\u667A\u80FD\u4F53\u590D\u7528\uFF0C\u4E0D\u5F3A\u5236\u5F52\u5C5E\u3002", "Built-in actions and templates are reusable across agents.") });
+    const toolRow = (id, label) => {
+      const row = toolsHost.createDiv({ cls: "agent-tool-row" });
+      const check = row.createEl("input", { type: "checkbox", attr: { id: "agent-tool-" + id } });
+      check.checked = this.tools.has(id);
+      check.onchange = () => {
+        if (check.checked)
+          this.tools.add(id);
+        else
+          this.tools.delete(id);
+      };
+      row.createEl("label", { attr: { for: "agent-tool-" + id }, text: label });
+    };
+    for (const [id, label] of AGENT_BUILTIN_TOOLS)
+      toolRow(id, label);
+    for (const prompt of this.prompts)
+      toolRow("custom:" + prompt.id, prompt.name);
+    new import_obsidian11.Setting(contentEl).setName(ui("\u542F\u7528\u667A\u80FD\u4F53", "Enable agent")).setDesc(ui("\u505C\u7528\u540E\u4E0D\u663E\u793A\u5728\u5BF9\u8BDD\u5207\u6362\u5217\u8868\uFF0C\u4E5F\u4E0D\u53C2\u4E0E\u7F16\u6392\u94FE\u3002", "Disabled agents are hidden from the switcher and skipped in the chain.")).addToggle((toggle) => toggle.setValue(this.enabled).onChange((value) => this.enabled = value));
+    new import_obsidian11.Setting(contentEl).addButton((btn) => btn.setButtonText(t("common.cancel")).onClick(() => this.close())).addButton((btn) => btn.setButtonText(t("common.save")).setCta().onClick(() => {
+      if (!this.name.trim()) {
+        new import_obsidian11.Notice(t("validation.nameRequired"));
+        return;
+      }
+      this.onSave({
+        name: this.name.trim(),
+        description: this.description.trim(),
+        modelProfileId: this.modelProfileId,
+        systemPrompt: this.systemPrompt.trim(),
+        temperature: this.temperature,
+        contextScope: this.contextScope,
+        outputMode: this.outputMode,
+        tools: [...this.tools],
+        enabled: this.enabled
+      });
+      this.close();
+    }));
+  }
+  onClose() {
+    this.contentEl.empty();
   }
 };
 var ImportPromptsModal = class extends import_obsidian11.Modal {
@@ -10537,7 +11345,11 @@ var AIWorkbenchPlugin = class extends import_obsidian15.Plugin {
       categoryOrder: Array.isArray(saved == null ? void 0 : saved.categoryOrder) ? saved.categoryOrder : [],
       builtInOrder: Array.isArray(saved == null ? void 0 : saved.builtInOrder) ? saved.builtInOrder : [],
       hiddenBuiltinActions: Array.isArray(saved == null ? void 0 : saved.hiddenBuiltinActions) ? saved.hiddenBuiltinActions : [],
-      builtinActionOverrides: (saved == null ? void 0 : saved.builtinActionOverrides) && typeof saved.builtinActionOverrides === "object" ? saved.builtinActionOverrides : {}
+      builtinActionOverrides: (saved == null ? void 0 : saved.builtinActionOverrides) && typeof saved.builtinActionOverrides === "object" ? saved.builtinActionOverrides : {},
+      agents: [],
+      activeAgent: typeof (saved == null ? void 0 : saved.activeAgent) === "string" ? saved.activeAgent : "",
+      chainGroups: [],
+      activeChainGroup: typeof (saved == null ? void 0 : saved.activeChainGroup) === "string" ? saved.activeChainGroup : ""
     };
     this.settings.customPrompts.deletedDefaultPromptIds = ((_c = saved == null ? void 0 : saved.customPrompts) == null ? void 0 : _c.deletedDefaultPromptIds) || [];
     this.settings.customPrompts.prompts = withDefaultSidebarPrompts(
@@ -10546,6 +11358,8 @@ var AIWorkbenchPlugin = class extends import_obsidian15.Plugin {
     );
     migrateModelSettings(this.settings, Array.isArray(saved == null ? void 0 : saved.profiles));
     syncActiveProfileToLegacy(this.settings);
+    migrateAgentSettings(this.settings, saved);
+    migrateChainGroups(this.settings, saved);
   }
   async saveSettings() {
     var _a, _b, _c, _d;
@@ -10617,6 +11431,62 @@ var AIWorkbenchPlugin = class extends import_obsidian15.Plugin {
   getPublishingService() {
     return this.publishingService;
   }
+  getAgents() {
+    return this.settings.agents;
+  }
+  getActiveAgent() {
+    return resolveAgent(this.settings.agents, this.settings.activeAgent);
+  }
+  selectAgent(id) {
+    this.settings.activeAgent = id;
+  }
+  getChainGroups() {
+    return this.settings.chainGroups;
+  }
+  getActiveGroup() {
+    return resolveGroup(this.settings.chainGroups, this.settings.activeChainGroup);
+  }
+  selectChainGroup(id) {
+    this.settings.activeChainGroup = id;
+  }
+  /** 智能体请求设置：绑定档案优先，未绑定时跟随当前默认 chat 档案。 */
+  agentRequestSettings(agent) {
+    var _a;
+    const profile = (_a = agentModelProfile(agent, this.settings.profiles)) != null ? _a : activeModel(this.settings, "chat");
+    return { ...modelConnection(profile, "chat"), temperature: agent.temperature };
+  }
+  /**
+   * 按编排链顺序流转：首节点吃初始输入，其后每个节点以上一节点产出为输入。
+   * 指定编排组时按组内节点顺序；未指定则回退到全部启用智能体。停用节点已过滤；任一节点失败即中止后续流转。
+   */
+  async runAgentChain(initial, onNode, groupId) {
+    const group = groupId ? getGroup(this.settings.chainGroups, groupId) : this.getActiveGroup();
+    const chain = group ? groupNodes(group, this.settings.agents) : buildAgentChain(this.settings.agents);
+    const results = [];
+    let input = initial;
+    try {
+      for (let i = 0; i < chain.length; i++) {
+        const node = chain[i];
+        this.aiService.updateSettings(this.agentRequestSettings(node));
+        const response = await this.aiService.chat(node.systemPrompt || DEFAULT_SYSTEM_PROMPT, input, {
+          system: node.systemPrompt,
+          temperature: node.temperature
+        });
+        if (!response.success || !response.content) {
+          const error = response.error || "AI \u5904\u7406\u5931\u8D25";
+          results.push({ node, output: "", error });
+          onNode(node, "", i, chain.length);
+          break;
+        }
+        results.push({ node, output: response.content });
+        onNode(node, response.content, i, chain.length);
+        input = response.content;
+      }
+    } finally {
+      this.aiService.updateSettings(this.settings.api);
+    }
+    return results;
+  }
   /**
    * 供侧栏 AI 对话面板调用：走当前文本模型（兼容端点）对话。
    */
@@ -10624,8 +11494,8 @@ var AIWorkbenchPlugin = class extends import_obsidian15.Plugin {
     return this.aiService.chat(prompt, context);
   }
   /** 供侧栏 AI 对话面板调用：流式走当前文本模型对话。 */
-  async chatStream(prompt, context, onChunk, signal) {
-    return this.aiService.chatStream(prompt, context, onChunk, signal);
+  async chatStream(prompt, context, onChunk, signal, options) {
+    return this.aiService.chatStream(prompt, context, onChunk, signal, options);
   }
   /** 仅持久化聊天面板状态（后端选择 / 偏好 / 历史），不触发侧栏重建 */
   async persistChatSettings() {
@@ -11374,8 +12244,8 @@ var AIWorkbenchPlugin = class extends import_obsidian15.Plugin {
       getCategorizedPresets(),
       async (selectedPresets) => {
         let imported = 0;
-        for (const preset of selectedPresets) {
-          this.customPromptsService.add(preset);
+        for (const preset2 of selectedPresets) {
+          this.customPromptsService.add(preset2);
           imported++;
         }
         await this.saveSettings();
@@ -12033,10 +12903,12 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
     };
     let streamController = null;
     let streaming = false;
-    const createBotBubble = () => {
+    const createBotBubble = (label) => {
       const msg = log.createDiv({ cls: "ai-workbench-chat-msg is-bot" });
       msg.createDiv({ cls: "avatar", text: "AI" });
       const body = msg.createDiv({ cls: "msg-body" });
+      if (label == null ? void 0 : label.trim())
+        body.createDiv({ cls: "msg-name", text: label.trim() });
       const bubble = body.createDiv({ cls: "bubble" });
       log.scrollTop = log.scrollHeight;
       return { msg, body, bubble };
@@ -12058,7 +12930,7 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
         retryBtn.onclick = () => void resend();
       }
     };
-    const appendMsg = (role, text, opts2) => {
+    const appendMsg = (role, text, opts2, agent) => {
       if (role === "user") {
         const msg = log.createDiv({ cls: "ai-workbench-chat-msg is-user" });
         msg.createDiv({ cls: "avatar", text: ui("\u6211", "Me") });
@@ -12067,16 +12939,16 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
         log.scrollTop = log.scrollHeight;
         return msg;
       }
-      const { body, bubble } = createBotBubble();
+      const { body, bubble } = createBotBubble(agent);
       if (opts2 == null ? void 0 : opts2.error)
         bubble.classList.add("is-error");
       renderBubble(bubble, text);
       attachBotActions(body, text, opts2);
       return body.closest(".ai-workbench-chat-msg");
     };
-    const recordMessage = (role, text, error = false) => {
+    const recordMessage = (role, text, error = false, agent) => {
       const sess = getSession();
-      sess.messages.push({ role, text, timestamp: Date.now(), error });
+      sess.messages.push({ role, text, timestamp: Date.now(), error, agent });
       if (sess.messages.length > 100)
         sess.messages = sess.messages.slice(-100);
       sess.updatedAt = Date.now();
@@ -12091,7 +12963,7 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
         appendMsg("bot", ui("\u4F60\u597D\uFF0C\u5DF2\u63A5\u5165\u6240\u9009\u540E\u7AEF\uFF0C\u53EF\u4EE5\u76F4\u63A5\u63D0\u95EE\u3002", "Hi. Connect to the selected backend and ask a question."));
       } else {
         for (const m of sess.messages)
-          appendMsg(m.role, m.text, { error: !!m.error });
+          appendMsg(m.role, m.text, { error: !!m.error }, m.agent);
       }
     };
     renderLog();
@@ -12134,32 +13006,51 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
       void this.plugin.persistChatSettings();
       renderLog();
     };
-    const inputZone = panel.createDiv({ cls: "ai-workbench-chat-input-zone" });
-    const quickRow = inputZone.createDiv({ cls: "ai-workbench-chat-quick" });
-    const quickPool = [
-      ui("\u6DA6\u8272\u8FD9\u6BB5\u6587\u5B57", "Polish this text"),
-      ui("\u6539\u6210\u5C0F\u7EA2\u4E66\u98CE\u683C", "Rewrite for Xiaohongshu"),
-      ui("\u751F\u6210\u51E0\u4E2A\u6807\u9898", "Generate several titles"),
-      ui("\u603B\u7ED3\u8981\u70B9", "Summarize the key points"),
-      ui("\u63D0\u70BC\u5F85\u529E\u4E8B\u9879", "Extract action items"),
-      ui("\u68C0\u67E5\u903B\u8F91\u6F0F\u6D1E", "Check logic gaps"),
-      ui("\u6269\u5199\u6210\u5B8C\u6574\u6BB5\u843D", "Expand into a paragraph"),
-      ui("\u6539\u6210\u6C47\u62A5\u53E3\u5F84", "Rewrite for a report"),
-      ui("\u751F\u6210\u6458\u8981\u63D0\u7EB2", "Generate an outline"),
-      ui("\u6539\u6210\u53E3\u8BED\u5316\u8868\u8FBE", "Make it conversational")
-    ];
-    const renderQuick = () => {
-      quickRow.empty();
-      [...quickPool].sort(() => Math.random() - 0.5).slice(0, 3).forEach((q) => {
-        const chip = quickRow.createEl("button", { cls: "quick-ask", text: q });
-        chip.onclick = () => {
-          input.value = q + "\uFF1A";
-          input.focus();
-          autoGrow();
-        };
-      });
+    const chainBtn = optionsRow.createEl("button", { cls: "ghost-btn", text: ui("\u4E32\u8054\u7F16\u6392", "Run chain") });
+    let chaining = false;
+    chainBtn.onclick = async () => {
+      var _a, _b, _c;
+      if (chaining || streaming)
+        return;
+      const group = this.plugin.getActiveGroup();
+      const chain = group ? groupNodes(group, this.plugin.settings.agents) : buildAgentChain(this.plugin.settings.agents);
+      if (chain.length === 0) {
+        new import_obsidian15.Notice(ui("\u7F16\u6392\u7EC4\u6682\u65E0\u542F\u7528\u8282\u70B9", "The chain group has no enabled node"));
+        return;
+      }
+      const sess = getSession();
+      const lastUser = (_c = (_b = [...(_a = sess == null ? void 0 : sess.messages) != null ? _a : []].reverse().find((m) => m.role === "user")) == null ? void 0 : _b.text) != null ? _c : "";
+      const initial = input.value.trim() || lastPrompt || lastUser;
+      if (!initial) {
+        new import_obsidian15.Notice(ui("\u8BF7\u5148\u8F93\u5165\u8981\u6D41\u8F6C\u7684\u5185\u5BB9", "Type the initial content to run the chain"));
+        return;
+      }
+      chaining = true;
+      chainBtn.disabled = true;
+      appendMsg("user", initial);
+      recordMessage("user", initial);
+      input.value = "";
+      try {
+        await this.plugin.runAgentChain(initial, (node, output) => {
+          const { body, bubble } = createBotBubble(node.name);
+          if (output) {
+            renderBubble(bubble, output);
+            attachBotActions(body, output);
+            recordMessage("bot", output, false, node.name);
+          } else {
+            bubble.addClass("is-error");
+            const failed = ui("\u8282\u70B9\u6267\u884C\u5931\u8D25", "Node failed");
+            bubble.textContent = failed;
+            attachBotActions(body, failed, { error: true });
+            recordMessage("bot", failed, true, node.name);
+          }
+        }, group == null ? void 0 : group.id);
+      } finally {
+        chaining = false;
+        chainBtn.disabled = false;
+      }
     };
-    renderQuick();
+    const inputZone = panel.createDiv({ cls: "ai-workbench-chat-input-zone" });
     const input = inputZone.createEl("textarea", {
       cls: "ai-workbench-chat-input",
       attr: { placeholder: ui("\u8F93\u5165\u6D88\u606F\uFF0C\u56DE\u8F66\u53D1\u9001\uFF0CShift+\u56DE\u8F66\u6362\u884C\u2026", "Type a message, Enter to send\u2026") }
@@ -12210,9 +13101,81 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
     const modelFoot = modelPop.createDiv({ cls: "pop-foot" });
     const manageModelBtn = modelFoot.createEl("button", { text: ui("\u7BA1\u7406\u6A21\u578B\u6863\u6848", "Manage models") });
     manageModelBtn.onclick = () => this.plugin.openWorkbenchSettings("models");
+    const agentPop = inputZone.createDiv({ cls: "ai-workbench-chat-pop" });
+    const agentListEl = agentPop.createDiv();
+    const selectAgent = (id) => {
+      this.plugin.selectAgent(id);
+      void this.plugin.persistChatSettings();
+      renderAgentMenu();
+      refreshBarLabels();
+    };
+    const renderAgentMenu = () => {
+      var _a;
+      agentListEl.empty();
+      const agents = this.plugin.settings.agents;
+      if (agents.length === 0) {
+        const empty = agentListEl.createDiv({ cls: "pop-item" });
+        empty.createSpan({ cls: "pi-sub", text: ui("\u6682\u65E0\u667A\u80FD\u4F53\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u65B0\u5EFA\u3002", "No agent; add one in settings.") });
+        return;
+      }
+      for (const a of agents) {
+        const item = agentListEl.createEl("div", { cls: "pop-item" });
+        if (!a.enabled)
+          item.addClass("is-disabled");
+        if (a.id === this.plugin.settings.activeAgent)
+          item.addClass("active");
+        item.createSpan({ cls: "pi-name", text: a.name });
+        const bound = agentModelProfile(a, this.plugin.settings.profiles);
+        item.createSpan({ cls: "pi-sub", text: ((_a = bound == null ? void 0 : bound.name) == null ? void 0 : _a.trim()) || (bound == null ? void 0 : bound.model) || ui("\u8DDF\u968F\u9ED8\u8BA4\u6A21\u578B", "Default model") });
+        if (a.enabled)
+          item.onclick = () => selectAgent(a.id);
+      }
+    };
+    const agentFoot = agentPop.createDiv({ cls: "pop-foot" });
+    const manageAgentBtn = agentFoot.createEl("button", { text: ui("\u7BA1\u7406\u667A\u80FD\u4F53\u2026", "Manage agents") });
+    manageAgentBtn.onclick = () => this.plugin.openWorkbenchSettings("agents");
+    const groupPop = inputZone.createDiv({ cls: "ai-workbench-chat-pop" });
+    const groupListEl = groupPop.createDiv();
+    const selectGroup = (id) => {
+      this.plugin.selectChainGroup(id);
+      void this.plugin.persistChatSettings();
+      renderGroupMenu();
+      refreshBarLabels();
+    };
+    const renderGroupMenu = () => {
+      groupListEl.empty();
+      const groups = this.plugin.settings.chainGroups;
+      if (groups.length === 0) {
+        const empty = groupListEl.createDiv({ cls: "pop-item" });
+        empty.createSpan({ cls: "pi-sub", text: ui("\u6682\u65E0\u7F16\u6392\u7EC4\uFF0C\u8BF7\u5728\u8BBE\u7F6E\u4E2D\u65B0\u5EFA\u3002", "No chain group; add one in settings.") });
+        return;
+      }
+      for (const g of groups) {
+        const item = groupListEl.createEl("div", { cls: "pop-item" });
+        if (!g.enabled)
+          item.addClass("is-disabled");
+        if (g.id === this.plugin.settings.activeChainGroup)
+          item.addClass("active");
+        item.createSpan({ cls: "pi-name", text: g.name });
+        item.createSpan({ cls: "pi-sub", text: ui("{n} \u4E2A\u8282\u70B9", "{n} nodes").replace("{n}", String(g.agentIds.length)) });
+        if (g.enabled)
+          item.onclick = () => selectGroup(g.id);
+      }
+    };
+    const groupFoot = groupPop.createDiv({ cls: "pop-foot" });
+    const manageGroupBtn = groupFoot.createEl("button", { text: ui("\u7BA1\u7406\u7F16\u6392\u7EC4\u2026", "Manage groups") });
+    manageGroupBtn.onclick = () => this.plugin.openWorkbenchSettings("agents");
     renderSessionMenu();
     renderModelMenu();
+    renderAgentMenu();
+    renderGroupMenu();
     const inputBar = inputZone.createDiv({ cls: "ai-workbench-chat-actions" });
+    const agentBtn = inputBar.createEl("button", { cls: "bar-btn", attr: { title: ui("\u667A\u80FD\u4F53", "Agent") } });
+    (0, import_obsidian15.setIcon)(agentBtn, "bot");
+    const agentBtnName = agentBtn.createSpan({ cls: "name" });
+    const groupBtn = inputBar.createEl("button", { cls: "bar-btn", attr: { title: ui("\u7F16\u6392\u7EC4", "Chain group") } });
+    (0, import_obsidian15.setIcon)(groupBtn, "layers");
+    const groupBtnName = groupBtn.createSpan({ cls: "name" });
     const sessionBtn = inputBar.createEl("button", { cls: "bar-btn", attr: { title: ui("\u4F1A\u8BDD", "Conversation") } });
     (0, import_obsidian15.setIcon)(sessionBtn, "messages-square");
     const sessionBtnName = sessionBtn.createSpan({ cls: "name" });
@@ -12220,6 +13183,10 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
     (0, import_obsidian15.setIcon)(modelBtn, "cpu");
     const modelBtnName = modelBtn.createSpan({ cls: "name" });
     const refreshBarLabels = () => {
+      const activeAgent = this.plugin.getActiveAgent();
+      agentBtnName.textContent = activeAgent ? activeAgent.name : ui("\u9ED8\u8BA4\u52A9\u624B", "Default");
+      const activeGroup = this.plugin.getActiveGroup();
+      groupBtnName.textContent = activeGroup ? activeGroup.name : ui("\u9ED8\u8BA4\u7F16\u6392", "Default group");
       sessionBtnName.textContent = sessionTitle(getSession());
       const active = activeModel(this.plugin.settings, "chat");
       modelBtnName.textContent = active ? active.model || active.name : ui("\u672A\u914D\u7F6E", "None");
@@ -12229,6 +13196,18 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
     const closePops = () => {
       sessionPop.classList.remove("open");
       modelPop.classList.remove("open");
+      agentPop.classList.remove("open");
+      groupPop.classList.remove("open");
+    };
+    agentBtn.onclick = (e) => {
+      e.stopPropagation();
+      closePops();
+      agentPop.classList.toggle("open");
+    };
+    groupBtn.onclick = (e) => {
+      e.stopPropagation();
+      closePops();
+      groupPop.classList.toggle("open");
     };
     sessionBtn.onclick = (e) => {
       e.stopPropagation();
@@ -12245,14 +13224,16 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
         closePops();
     });
     const sendBtn = inputBar.createEl("button", { cls: "mod-cta ai-workbench-chat-send", text: ui("\u53D1\u9001", "Send") });
-    const readContext = async () => {
+    const readContext = async (scope) => {
       var _a, _b;
       let context = "";
       const selection = (_b = (_a = this.plugin).getSelectedText) == null ? void 0 : _b.call(_a);
-      if (selCheck.checked && selection)
+      const attachSelection = scope === "selection" || scope === "note+selection";
+      const attachNote = scope === "note" || scope === "note+selection";
+      if (attachSelection && selCheck.checked && selection)
         context += selection;
       const file = this.app.workspace.getActiveFile();
-      if (noteCheck.checked && file) {
+      if (attachNote && noteCheck.checked && file) {
         const content = await this.app.vault.read(file);
         context = context ? context + "\n\n---\n\n" + content : content;
       }
@@ -12268,22 +13249,29 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
       lastPrompt = prompt;
       lastContext = context;
       setStreamingUI(true);
-      const created = createBotBubble();
+      const activeAgent = this.plugin.getActiveAgent();
+      const created = createBotBubble(activeAgent == null ? void 0 : activeAgent.name);
       const cursor = created.body.createSpan({ cls: "stream-cursor" });
       let replyText = "";
       let error = false;
       let aborted = false;
       streamController = new AbortController();
+      const ai = this.plugin.aiService;
+      let agentApplied = false;
       try {
         if (chat.backend === "claudian") {
           await this.plugin.sendSelectionToClaudian(context || prompt, prompt);
           replyText = ui("\u5DF2\u53D1\u9001\u5230 Claudian\uFF0C\u8BF7\u5728\u5176\u9762\u677F\u67E5\u770B\u7ED3\u679C\u3002", "Sent to Claudian; check its panel for the result.");
         } else {
+          if (activeAgent) {
+            ai.updateSettings(this.plugin.agentRequestSettings(activeAgent));
+            agentApplied = true;
+          }
           const response = await this.plugin.chatStream(prompt, context, (delta) => {
             replyText += delta;
             created.bubble.textContent = replyText;
             log.scrollTop = log.scrollHeight;
-          }, streamController.signal);
+          }, streamController.signal, activeAgent ? { system: activeAgent.systemPrompt, temperature: activeAgent.temperature } : void 0);
           if (response.aborted)
             aborted = true;
           else if (response.success && response.content)
@@ -12303,6 +13291,8 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
           replyText = ui("\u51FA\u9519\u4E86\uFF1A", "Error: ") + (err instanceof Error ? err.message : String(err));
         }
       } finally {
+        if (agentApplied)
+          ai.updateSettings(this.plugin.settings.api);
         streamController = null;
         cursor.remove();
         setStreamingUI(false);
@@ -12315,7 +13305,7 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
             created.bubble.classList.add("is-stopped");
           renderBubble(created.bubble, replyText);
           attachBotActions(created.body, replyText, { error, aborted });
-          recordMessage("bot", replyText, error);
+          recordMessage("bot", replyText, error, activeAgent == null ? void 0 : activeAgent.name);
         }
       }
     };
@@ -12324,6 +13314,7 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
         void submit(lastPrompt, lastContext);
     };
     const send = async () => {
+      var _a;
       if (streaming) {
         streamController == null ? void 0 : streamController.abort();
         return;
@@ -12334,7 +13325,8 @@ var WorkbenchView = class extends import_obsidian15.ItemView {
       appendMsg("user", prompt);
       recordMessage("user", prompt);
       input.value = "";
-      const context = await readContext();
+      const activeAgent = this.plugin.getActiveAgent();
+      const context = await readContext((_a = activeAgent == null ? void 0 : activeAgent.contextScope) != null ? _a : "note+selection");
       await submit(prompt, context);
     };
     sendBtn.onclick = () => void send();
@@ -13209,8 +14201,8 @@ var PresetImportModal = class extends import_obsidian15.Modal {
     this.categorizedPresets = categorizedPresets;
     this.onImport = onImport;
     for (const cat of categorizedPresets) {
-      for (const preset of cat.presets) {
-        this.allPresets.push(preset);
+      for (const preset2 of cat.presets) {
+        this.allPresets.push(preset2);
       }
     }
   }
@@ -13251,24 +14243,24 @@ var PresetImportModal = class extends import_obsidian15.Modal {
       header.createEl("span", { text: cat.category.icon + " " + cat.category.name, cls: "preset-category-name" });
       header.createEl("span", { text: cat.category.description, cls: "preset-category-desc" });
       const list = section.createDiv({ cls: "preset-category-list" });
-      for (const preset of cat.presets) {
+      for (const preset2 of cat.presets) {
         const item = list.createDiv({
-          cls: "preset-item" + (this.selected.has(preset.name) ? " selected" : "")
+          cls: "preset-item" + (this.selected.has(preset2.name) ? " selected" : "")
         });
         const checkbox = item.createEl("input", { type: "checkbox" });
-        checkbox.checked = this.selected.has(preset.name);
+        checkbox.checked = this.selected.has(preset2.name);
         checkbox.addEventListener("change", () => {
           if (checkbox.checked) {
-            this.selected.add(preset.name);
+            this.selected.add(preset2.name);
           } else {
-            this.selected.delete(preset.name);
+            this.selected.delete(preset2.name);
           }
           item.toggleClass("selected", checkbox.checked);
           this.updateCount();
         });
         const info = item.createDiv({ cls: "preset-info" });
-        info.createEl("strong", { text: preset.name });
-        info.createEl("p", { text: preset.description, cls: "preset-desc" });
+        info.createEl("strong", { text: preset2.name });
+        info.createEl("p", { text: preset2.description, cls: "preset-desc" });
       }
     }
   }

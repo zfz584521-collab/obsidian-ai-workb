@@ -3,7 +3,7 @@ import { configHelp } from './ui/config-help';
  * Settings Tab - Plugin settings UI
  */
 
-import { App, PluginSettingTab, Setting, Modal, Notice, debounce } from 'obsidian';
+import { App, PluginSettingTab, Setting, Modal, Notice, debounce, setIcon } from 'obsidian';
 import type AIWorkbenchPlugin from '../main';
 import { CustomPrompt, ShortcutBinding } from './types';
 import { PRESET_CATEGORIES } from './services/presets';
@@ -13,8 +13,16 @@ import { DEFAULT_XIAOHONGSHU_FORMATTING_RULES } from './xiaohongshu/formatting';
 import { t, i18n } from './i18n';
 import { renderTabs, ui } from './ui/tabs';
 
-type SettingsSection = 'models' | 'templates' | 'publishing' | 'general';
-import type { ModelKind } from './services/model-profiles';
+type SettingsSection = 'models' | 'agents' | 'templates' | 'publishing' | 'general';
+import type { ModelKind, ModelProfile } from './services/model-profiles';
+import { activeModel } from './services/model-profiles';
+import {
+    addAgent, updateAgent, duplicateAgent, removeAgent, toggleAgent, moveAgent,
+    agentModelProfile, type AgentProfile, type AgentContextScope, type AgentOutputMode,
+    addChainGroup, updateChainGroup, duplicateChainGroup, removeChainGroup, toggleChainGroup,
+    moveChainGroup, addChainNode, removeChainNode, moveChainNode, getGroup,
+    type AgentChainGroup
+} from './services/agents';
 import { ModelTester } from './services/model-test';
 import { ModelSettingsUI } from './ui/model-settings';
 
@@ -48,12 +56,14 @@ export class WorkbenchSettingTab extends PluginSettingTab {
         containerEl.addClass('ai-workbench-settings');
         renderTabs(containerEl, ui('工作台设置', 'Workbench settings'), [
             { id: 'models', label: ui('模型', 'Models') },
+            { id: 'agents', label: ui('智能体', 'Agents') },
             { id: 'templates', label: ui('模板与输出', 'Templates & output') },
             { id: 'publishing', label: t('settings.publishingPlatforms') },
             { id: 'general', label: ui('通用与维护', 'General & maintenance') }
         ], this.section, (section, panel) => {
             const help: Record<string, [string, string]> = {
                 models: ['三类模型各自设置默认档案。添加并保存后选择设为默认。API Key 应与地址所属服务商一致。', 'Select a default profile for each model type. Add, save and make default. The API key must belong to the endpoint provider.'],
+                agents: ['会话历史在所有智能体间共享，切换只换绑定模型与人设。编排组按场景拆分，组内节点按顺序串联；停用节点与未挂载动作不参与运行。', 'Conversations are shared across agents; switching only changes the bound model and persona. Chain groups split scenarios; nodes run in order. Disabled nodes and unmounted actions are skipped.'],
                 templates: ['模板填写任务名称和指令，输出方式决定追加、替换或新建笔记。导入时填写本插件导出的模板 JSON。', 'Set a task name and instructions. Output mode controls appending, replacing or creating notes. Import accepts exported template JSON.'],
                 publishing: ['配置并启用目标平台，再从侧栏发布页编辑和提交草稿。官方接口使用平台凭据，Webhook 使用自己的中转地址和鉴权。', 'Configure and enable platforms, then edit and submit drafts in Publish. Official APIs use platform credentials; webhooks use your gateway URL and authentication.'],
                 general: ['设置语言、快捷键、右键菜单和备份。快捷键选择操作、按键及修饰键。备份管理可恢复笔记修改。', 'Configure language, shortcuts, context menus and backups. Shortcuts require an action, key and modifiers. Backup management restores note changes.']
@@ -62,6 +72,7 @@ export class WorkbenchSettingTab extends PluginSettingTab {
             this.section = section;
             this.modelSettings.clearPreviews();
             if (section === 'models') this.renderModelTabs(panel);
+            if (section === 'agents') this.renderAgentSection(panel);
             if (section === 'templates') this.renderTemplates(panel);
             if (section === 'publishing') this.renderPublishing(panel);
             if (section === 'general') this.renderGeneral(panel);
@@ -158,6 +169,238 @@ export class WorkbenchSettingTab extends PluginSettingTab {
                     avatar.defaultVoiceId = value.trim();
                     await this.plugin.saveSettings();
                 }));
+    }
+
+    // ============ Agents ============
+
+    private static BUILTIN_TOOL_LABELS: Record<string, string> = {
+        summarize: '总结',
+        outline: '大纲',
+        translate: '翻译',
+        format: '格式化',
+        mindmap: '思维导图',
+        mermaid: 'Mermaid 思维导图',
+        'wechat-insert-images': '公众号配图',
+        'generate-short-video': '生成短视频片段',
+        'merge-short-video': '合成短视频',
+        'generate-digital-human': '数字人口播'
+    };
+
+    private agentModelLabel(agent: AgentProfile): string {
+        const bound = agentModelProfile(agent, this.plugin.settings.profiles);
+        if (bound) return bound.name?.trim() || bound.model || bound.id;
+        const active = activeModel(this.plugin.settings, 'chat');
+        return active ? (active.model || active.name || active.id) : ui('跟随默认文本模型', 'Follow default text model');
+    }
+
+    private agentToolLabel(tool: string): string {
+        if (tool.startsWith('custom:')) {
+            const prompt = this.plugin.getCustomPromptsService().getById(tool.slice(7));
+            return prompt?.name ?? tool;
+        }
+        return WorkbenchSettingTab.BUILTIN_TOOL_LABELS[tool] ?? tool;
+    }
+
+    private renderAgentSection(containerEl: HTMLElement): void {
+        this.renderChainGroups(containerEl);
+        this.renderAgentList(containerEl);
+    }
+
+    private renderChainGroups(containerEl: HTMLElement): void {
+        containerEl.createEl('h2', { text: ui('编排组', 'Chain groups') });
+        containerEl.createEl('p', {
+            cls: 'muted',
+            text: ui('按场景拆分编排组，如公众号、朋友圈、短视频；组内节点按顺序串联，上一节点产出作为下一节点输入。',
+                'Group agents by scenario (article, moments, short video). Nodes run in order; each output feeds the next.')
+        });
+
+        new Setting(containerEl)
+            .setName(ui('新建编排组', 'New chain group'))
+            .setDesc(ui('创建一组有序的智能体编排。', 'Create an ordered agent chain.'))
+            .addButton(btn => btn
+                .setButtonText(t('common.create'))
+                .onClick(() => {
+                    new ChainGroupModal(this.app, async draft => {
+                        addChainGroup(this.plugin.settings, draft);
+                        await this.plugin.saveSettings();
+                        this.display();
+                    }, undefined, this.plugin.settings.agents).open();
+                }));
+
+        const groupList = containerEl.createDiv({ cls: 'ai-workbench-agent-list' });
+        const groups = this.plugin.settings.chainGroups;
+        if (groups.length === 0) {
+            groupList.createEl('p', { cls: 'muted', text: ui('暂无编排组', 'No chain group yet') });
+        }
+        groups.forEach((group, index) => {
+            const item = groupList.createDiv({ cls: 'ai-workbench-agent-item' });
+            if (!group.enabled) item.addClass('is-disabled');
+            const info = item.createDiv({ cls: 'agent-info' });
+            const titleRow = info.createDiv({ cls: 'agent-title-row' });
+            titleRow.createEl('strong', { text: group.name });
+            titleRow.createSpan({ cls: 'agent-model', text: ui('{n} 个节点', '{n} nodes').replace('{n}', String(group.agentIds.length)) });
+            if (group.description) info.createEl('p', { cls: 'agent-desc', text: group.description });
+            if (group.agentIds.length > 0) {
+                const chips = info.createDiv({ cls: 'agent-tools' });
+                for (const agentId of group.agentIds) {
+                    const agent = this.plugin.settings.agents.find(a => a.id === agentId);
+                    chips.createEl('span', { cls: 'agent-tool-chip', text: agent?.name ?? agentId });
+                }
+            }
+            const ops = item.createDiv({ cls: 'agent-ops' });
+            new Setting(ops)
+                .setName(group.enabled ? ui('已启用', 'Enabled') : ui('已停用', 'Disabled'))
+                .addToggle(toggle => toggle
+                    .setValue(group.enabled)
+                    .onChange(async value => {
+                        toggleChainGroup(this.plugin.settings, group.id, value);
+                        await this.plugin.saveSettings();
+                        this.display();
+                    }));
+            const upBtn = ops.createEl('button', { cls: 'ghost-btn', attr: { title: ui('上移', 'Move up') } });
+            setIcon(upBtn, 'arrow-up');
+            upBtn.disabled = index === 0;
+            upBtn.onclick = async () => {
+                moveChainGroup(this.plugin.settings, group.id, -1);
+                await this.plugin.saveSettings();
+                this.display();
+            };
+            const downBtn = ops.createEl('button', { cls: 'ghost-btn', attr: { title: ui('下移', 'Move down') } });
+            setIcon(downBtn, 'arrow-down');
+            downBtn.disabled = index === groups.length - 1;
+            downBtn.onclick = async () => {
+                moveChainGroup(this.plugin.settings, group.id, 1);
+                await this.plugin.saveSettings();
+                this.display();
+            };
+            ops.createEl('button', { text: t('common.edit'), cls: 'ghost-btn' }, btn => {
+                btn.addEventListener('click', () => {
+                    new ChainGroupModal(this.app, async draft => {
+                        updateChainGroup(this.plugin.settings, group.id, draft);
+                        await this.plugin.saveSettings();
+                        this.display();
+                    }, group, this.plugin.settings.agents).open();
+                });
+            });
+            ops.createEl('button', { text: ui('复制', 'Duplicate'), cls: 'ghost-btn' }, btn => {
+                btn.addEventListener('click', async () => {
+                    duplicateChainGroup(this.plugin.settings, group.id);
+                    await this.plugin.saveSettings();
+                    this.display();
+                });
+            });
+            ops.createEl('button', { text: t('common.delete'), cls: 'mod-warning ghost-btn' }, btn => {
+                btn.addEventListener('click', async () => {
+                    if (!window.confirm(ui('确定删除该编排组吗？', 'Delete this chain group?'))) return;
+                    removeChainGroup(this.plugin.settings, group.id);
+                    await this.plugin.saveSettings();
+                    this.display();
+                });
+            });
+        });
+    }
+
+    private renderAgentList(containerEl: HTMLElement): void {
+        containerEl.createEl('h2', { text: ui('智能体节点', 'Agent nodes') });
+        containerEl.createEl('p', {
+            cls: 'muted',
+            text: ui('会话历史在所有智能体间共享；智能体作为可复用节点，可被任意编排组挂载。',
+                'Conversations are shared across agents. Agents are reusable nodes that any chain group can mount.')
+        });
+
+        new Setting(containerEl)
+            .setName(ui('新建智能体', 'New agent'))
+            .setDesc(ui('创建独立人设、绑定模型与复用动作的智能体。', 'Create an agent with its own persona, model and reusable actions.'))
+            .addButton(btn => btn
+                .setButtonText(t('common.create'))
+                .onClick(() => {
+                    new AgentModal(this.app, async draft => {
+                        addAgent(this.plugin.settings, draft);
+                        await this.plugin.saveSettings();
+                        this.display();
+                    }, undefined, this.plugin.settings.profiles, this.plugin.getCustomPromptsService().getAll()).open();
+                }));
+
+        const list = containerEl.createDiv({ cls: 'ai-workbench-agent-list' });
+        const agents = this.plugin.settings.agents;
+        if (agents.length === 0) {
+            list.createEl('p', { cls: 'muted', text: ui('暂无智能体', 'No agents yet') });
+            return;
+        }
+
+        agents.forEach((agent, index) => {
+            const item = list.createDiv({ cls: 'ai-workbench-agent-item' });
+            if (!agent.enabled) item.addClass('is-disabled');
+
+            const info = item.createDiv({ cls: 'agent-info' });
+            const titleRow = info.createDiv({ cls: 'agent-title-row' });
+            titleRow.createEl('strong', { text: agent.name });
+            titleRow.createSpan({ cls: 'agent-model', text: this.agentModelLabel(agent) });
+            if (agent.description) info.createEl('p', { cls: 'agent-desc', text: agent.description });
+            if (agent.tools.length > 0) {
+                const chips = info.createDiv({ cls: 'agent-tools' });
+                for (const tool of agent.tools) {
+                    chips.createEl('span', { cls: 'agent-tool-chip', text: this.agentToolLabel(tool) });
+                }
+            }
+
+            const ops = item.createDiv({ cls: 'agent-ops' });
+
+            new Setting(ops)
+                .setName(agent.enabled ? ui('已启用', 'Enabled') : ui('已停用', 'Disabled'))
+                .addToggle(toggle => toggle
+                    .setValue(agent.enabled)
+                    .onChange(async value => {
+                        toggleAgent(this.plugin.settings, agent.id, value);
+                        await this.plugin.saveSettings();
+                        this.display();
+                    }));
+
+            const upBtn = ops.createEl('button', { cls: 'ghost-btn', attr: { title: ui('上移', 'Move up') } });
+            setIcon(upBtn, 'arrow-up');
+            upBtn.disabled = index === 0;
+            upBtn.onclick = async () => {
+                moveAgent(this.plugin.settings, agent.id, -1);
+                await this.plugin.saveSettings();
+                this.display();
+            };
+
+            const downBtn = ops.createEl('button', { cls: 'ghost-btn', attr: { title: ui('下移', 'Move down') } });
+            setIcon(downBtn, 'arrow-down');
+            downBtn.disabled = index === agents.length - 1;
+            downBtn.onclick = async () => {
+                moveAgent(this.plugin.settings, agent.id, 1);
+                await this.plugin.saveSettings();
+                this.display();
+            };
+
+            ops.createEl('button', { text: t('common.edit'), cls: 'ghost-btn' }, btn => {
+                btn.addEventListener('click', () => {
+                    new AgentModal(this.app, async draft => {
+                        updateAgent(this.plugin.settings, agent.id, draft);
+                        await this.plugin.saveSettings();
+                        this.display();
+                    }, agent, this.plugin.settings.profiles, this.plugin.getCustomPromptsService().getAll()).open();
+                });
+            });
+
+            ops.createEl('button', { text: ui('复制', 'Duplicate'), cls: 'ghost-btn' }, btn => {
+                btn.addEventListener('click', async () => {
+                    duplicateAgent(this.plugin.settings, agent.id);
+                    await this.plugin.saveSettings();
+                    this.display();
+                });
+            });
+
+            ops.createEl('button', { text: t('common.delete'), cls: 'mod-warning ghost-btn' }, btn => {
+                btn.addEventListener('click', async () => {
+                    if (!window.confirm(ui('确定删除该智能体吗？', 'Delete this agent?'))) return;
+                    removeAgent(this.plugin.settings, agent.id);
+                    await this.plugin.saveSettings();
+                    this.display();
+                });
+            });
+        });
     }
 
     private renderTemplates(containerEl: HTMLElement): void {
@@ -933,6 +1176,357 @@ class ShortcutModal extends Modal {
     onClose() {
         const { contentEl } = this;
         contentEl.empty();
+    }
+}
+
+/**
+ * Chain Group Edit Modal
+ */
+interface ChainGroupDraft {
+    name: string;
+    description: string;
+    agentIds: string[];
+    enabled: boolean;
+}
+
+class ChainGroupModal extends Modal {
+    private onSave: (draft: ChainGroupDraft) => void;
+    private existing?: AgentChainGroup;
+    private agents: AgentProfile[];
+
+    private name: string = '';
+    private description: string = '';
+    private enabled: boolean = true;
+    private agentIds: string[] = [];
+
+    private nodeHost!: HTMLElement;
+    private pickSelect!: HTMLSelectElement;
+
+    constructor(
+        app: App,
+        onSave: (draft: ChainGroupDraft) => void,
+        existing?: AgentChainGroup,
+        agents: AgentProfile[] = []
+    ) {
+        super(app);
+        this.onSave = onSave;
+        this.existing = existing;
+        this.agents = agents;
+        if (existing) {
+            this.name = existing.name;
+            this.description = existing.description;
+            this.enabled = existing.enabled;
+            this.agentIds = [...existing.agentIds];
+        }
+    }
+
+    private agentName(id: string): string {
+        return this.agents.find(a => a.id === id)?.name ?? id;
+    }
+
+    private renderNodes(): void {
+        this.nodeHost.empty();
+        this.agentIds.forEach((id, index) => {
+            const row = this.nodeHost.createDiv({ cls: 'agent-tool-row' });
+            row.createSpan({ cls: 'node-order', text: String(index + 1) });
+            row.createSpan({ cls: 'node-name', text: this.agentName(id) });
+            const up = row.createEl('button', { cls: 'ghost-btn', attr: { title: ui('上移', 'Move up') } });
+            setIcon(up, 'arrow-up');
+            up.disabled = index === 0;
+            up.onclick = () => {
+                const target = index - 1;
+                [this.agentIds[index], this.agentIds[target]] = [this.agentIds[target], this.agentIds[index]];
+                this.renderNodes();
+            };
+            const down = row.createEl('button', { cls: 'ghost-btn', attr: { title: ui('下移', 'Move down') } });
+            setIcon(down, 'arrow-down');
+            down.disabled = index === this.agentIds.length - 1;
+            down.onclick = () => {
+                const target = index + 1;
+                [this.agentIds[index], this.agentIds[target]] = [this.agentIds[target], this.agentIds[index]];
+                this.renderNodes();
+            };
+            const remove = row.createEl('button', { cls: 'mod-warning ghost-btn', text: ui('移除', 'Remove') });
+            remove.onclick = () => {
+                this.agentIds.splice(index, 1);
+                this.renderNodes();
+            };
+        });
+
+        this.pickSelect.empty();
+        const available = this.agents.filter(a => !this.agentIds.includes(a.id));
+        if (available.length === 0) {
+            const opt = this.pickSelect.createEl('option', { value: '' });
+            opt.textContent = ui('无可选智能体', 'No agent available');
+        } else {
+            for (const agent of available) {
+                const opt = this.pickSelect.createEl('option', { value: agent.id });
+                opt.textContent = agent.name;
+            }
+        }
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass('ai-workbench-modal');
+        contentEl.createEl('h3', { text: this.existing ? ui('编辑编排组', 'Edit chain group') : ui('新建编排组', 'New chain group') });
+
+        new Setting(contentEl)
+            .setName(ui('编排组名称', 'Group name'))
+            .addText(text => text
+                .setPlaceholder(ui('如：公众号 / 朋友圈 / 短视频', 'e.g. Article / Moments / Short video'))
+                .setValue(this.name)
+                .onChange(value => this.name = value));
+
+        new Setting(contentEl)
+            .setName(ui('组说明', 'Description'))
+            .setDesc(ui('一句话说明这组编排的适用场景。', 'One-line summary of the scenario this group covers.'))
+            .addText(text => text
+                .setPlaceholder(ui('可选', 'Optional'))
+                .setValue(this.description)
+                .onChange(value => this.description = value));
+
+        const pickRow = contentEl.createDiv({ cls: 'agent-tools-host' });
+        pickRow.createEl('div', { cls: 'setting-item-name', text: ui('编排节点', 'Chain nodes') });
+        const pickLine = pickRow.createDiv({ cls: 'chain-pick-line' });
+        this.pickSelect = pickLine.createEl('select');
+        const addBtn = pickLine.createEl('button', { text: ui('添加节点', 'Add node') });
+        addBtn.onclick = () => {
+            const id = this.pickSelect.value;
+            if (id && !this.agentIds.includes(id)) {
+                this.agentIds.push(id);
+                this.renderNodes();
+            }
+        };
+        this.nodeHost = pickRow.createDiv({ cls: 'chain-node-list' });
+
+        new Setting(contentEl)
+            .setName(ui('启用编排组', 'Enable group'))
+            .setDesc(ui('停用后不显示在对话编排组列表，也不参与运行。', 'Disabled groups are hidden from the selector and skipped.'))
+            .addToggle(toggle => toggle
+                .setValue(this.enabled)
+                .onChange(value => this.enabled = value));
+
+        new Setting(contentEl)
+            .addButton(btn => btn
+                .setButtonText(t('common.cancel'))
+                .onClick(() => this.close()))
+            .addButton(btn => btn
+                .setButtonText(t('common.save'))
+                .setCta()
+                .onClick(() => {
+                    if (!this.name.trim()) {
+                        new Notice(t('validation.nameRequired'));
+                        return;
+                    }
+                    this.onSave({
+                        name: this.name.trim(),
+                        description: this.description.trim(),
+                        agentIds: [...this.agentIds],
+                        enabled: this.enabled
+                    });
+                    this.close();
+                }));
+
+        this.renderNodes();
+    }
+
+    onClose() {
+        this.contentEl.empty();
+    }
+}
+
+/**
+ * Agent Edit Modal
+ */
+interface AgentDraft {
+    name: string;
+    description: string;
+    modelProfileId: string;
+    systemPrompt: string;
+    temperature: number;
+    contextScope: AgentContextScope;
+    outputMode: AgentOutputMode;
+    tools: string[];
+    enabled: boolean;
+}
+
+const AGENT_BUILTIN_TOOLS: readonly [string, string][] = [
+    ['summarize', '总结'],
+    ['outline', '大纲'],
+    ['translate', '翻译'],
+    ['format', '格式化'],
+    ['mindmap', '思维导图'],
+    ['mermaid', 'Mermaid 思维导图'],
+    ['wechat-insert-images', '公众号配图'],
+    ['generate-short-video', '生成短视频片段'],
+    ['merge-short-video', '合成短视频'],
+    ['generate-digital-human', '数字人口播']
+];
+
+class AgentModal extends Modal {
+    private onSave: (draft: AgentDraft) => void;
+    private existing?: AgentProfile;
+    private profiles: ModelProfile[];
+    private prompts: CustomPrompt[];
+
+    private name: string = '';
+    private description: string = '';
+    private modelProfileId: string = '';
+    private systemPrompt: string = '';
+    private temperature: number = 0.7;
+    private contextScope: AgentContextScope = 'note+selection';
+    private outputMode: AgentOutputMode = 'append';
+    private tools: Set<string> = new Set();
+    private enabled: boolean = true;
+
+    constructor(
+        app: App,
+        onSave: (draft: AgentDraft) => void,
+        existing?: AgentProfile,
+        profiles: ModelProfile[] = [],
+        prompts: CustomPrompt[] = []
+    ) {
+        super(app);
+        this.onSave = onSave;
+        this.existing = existing;
+        this.profiles = profiles;
+        this.prompts = prompts;
+        if (existing) {
+            this.name = existing.name;
+            this.description = existing.description;
+            this.modelProfileId = existing.modelProfileId;
+            this.systemPrompt = existing.systemPrompt;
+            this.temperature = existing.temperature;
+            this.contextScope = existing.contextScope;
+            this.outputMode = existing.outputMode;
+            this.tools = new Set(existing.tools);
+            this.enabled = existing.enabled;
+        }
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass('ai-workbench-modal');
+
+        contentEl.createEl('h3', { text: this.existing ? ui('编辑智能体', 'Edit agent') : ui('新建智能体', 'New agent') });
+
+        new Setting(contentEl)
+            .setName(ui('智能体名称', 'Agent name'))
+            .addText(text => text
+                .setPlaceholder(ui('如：写作', 'e.g. Writer'))
+                .setValue(this.name)
+                .onChange(value => this.name = value));
+
+        new Setting(contentEl)
+            .setName(ui('职责描述', 'Description'))
+            .setDesc(ui('一句话说明该智能体负责什么。', 'One-line summary of what this agent does.'))
+            .addText(text => text
+                .setPlaceholder(ui('可选', 'Optional'))
+                .setValue(this.description)
+                .onChange(value => this.description = value));
+
+        new Setting(contentEl)
+            .setName(ui('绑定模型档案', 'Model profile'))
+            .setDesc(ui('留空则跟随当前默认文本模型。', 'Leave empty to follow the default text model.'))
+            .addDropdown(dropdown => {
+                dropdown.addOption('', ui('跟随默认文本模型', 'Follow default text model'));
+                for (const profile of this.profiles.filter(p => p.kind === 'chat')) {
+                    dropdown.addOption(profile.id, profile.name?.trim() || profile.model || profile.id);
+                }
+                dropdown.setValue(this.modelProfileId);
+                dropdown.onChange(value => this.modelProfileId = value);
+            });
+
+        new Setting(contentEl)
+            .setName(ui('人设 / 职责提示词', 'System prompt'))
+            .setDesc(ui('作为系统提示词发给模型，定义口吻、分工与约束。', 'Sent as the system prompt; defines tone, role and constraints.'))
+            .addTextArea(text => text
+                .setPlaceholder(ui('你是……', 'You are…'))
+                .setValue(this.systemPrompt)
+                .onChange(value => this.systemPrompt = value));
+
+        new Setting(contentEl)
+            .setName(ui('温度', 'Temperature'))
+            .setDesc(ui('越高越发散，越低越稳定。', 'Higher is more creative, lower is more focused.'))
+            .addSlider(slider => slider
+                .setLimits(0, 2, 0.1)
+                .setValue(this.temperature)
+                .setDynamicTooltip()
+                .onChange(value => this.temperature = value));
+
+        new Setting(contentEl)
+            .setName(ui('上下文范围', 'Context scope'))
+            .addDropdown(dropdown => dropdown
+                .addOption('selection', ui('仅选区', 'Selection only'))
+                .addOption('note', ui('当前笔记', 'Current note'))
+                .addOption('note+selection', ui('笔记 + 选区', 'Note + selection'))
+                .addOption('none', ui('不附带上下文', 'No context'))
+                .setValue(this.contextScope)
+                .onChange(value => this.contextScope = value as AgentContextScope));
+
+        new Setting(contentEl)
+            .setName(ui('默认输出方式', 'Default output mode'))
+            .addDropdown(dropdown => dropdown
+                .addOption('append', ui('追加到笔记', 'Append to note'))
+                .addOption('prepend', ui('前置到笔记', 'Prepend to note'))
+                .addOption('newFile', ui('新建文件', 'New file'))
+                .addOption('selection', ui('替换选区', 'Replace selection'))
+                .setValue(this.outputMode)
+                .onChange(value => this.outputMode = value as AgentOutputMode));
+
+        const toolsHost = contentEl.createDiv({ cls: 'agent-tools-host' });
+        toolsHost.createEl('div', { cls: 'setting-item-name', text: ui('挂载动作', 'Mounted actions') });
+        toolsHost.createEl('div', { cls: 'setting-item-description', text: ui('内置动作与模板可被任意智能体复用，不强制归属。', 'Built-in actions and templates are reusable across agents.') });
+
+        const toolRow = (id: string, label: string) => {
+            const row = toolsHost.createDiv({ cls: 'agent-tool-row' });
+            const check = row.createEl('input', { type: 'checkbox', attr: { id: 'agent-tool-' + id } });
+            check.checked = this.tools.has(id);
+            check.onchange = () => {
+                if (check.checked) this.tools.add(id); else this.tools.delete(id);
+            };
+            row.createEl('label', { attr: { for: 'agent-tool-' + id }, text: label });
+        };
+        for (const [id, label] of AGENT_BUILTIN_TOOLS) toolRow(id, label);
+        for (const prompt of this.prompts) toolRow('custom:' + prompt.id, prompt.name);
+
+        new Setting(contentEl)
+            .setName(ui('启用智能体', 'Enable agent'))
+            .setDesc(ui('停用后不显示在对话切换列表，也不参与编排链。', 'Disabled agents are hidden from the switcher and skipped in the chain.'))
+            .addToggle(toggle => toggle
+                .setValue(this.enabled)
+                .onChange(value => this.enabled = value));
+
+        new Setting(contentEl)
+            .addButton(btn => btn
+                .setButtonText(t('common.cancel'))
+                .onClick(() => this.close()))
+            .addButton(btn => btn
+                .setButtonText(t('common.save'))
+                .setCta()
+                .onClick(() => {
+                    if (!this.name.trim()) {
+                        new Notice(t('validation.nameRequired'));
+                        return;
+                    }
+                    this.onSave({
+                        name: this.name.trim(),
+                        description: this.description.trim(),
+                        modelProfileId: this.modelProfileId,
+                        systemPrompt: this.systemPrompt.trim(),
+                        temperature: this.temperature,
+                        contextScope: this.contextScope,
+                        outputMode: this.outputMode,
+                        tools: [...this.tools],
+                        enabled: this.enabled
+                    });
+                    this.close();
+                }));
+    }
+
+    onClose() {
+        this.contentEl.empty();
     }
 }
 

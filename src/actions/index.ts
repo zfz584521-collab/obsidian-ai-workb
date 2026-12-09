@@ -7,6 +7,8 @@ import { AIService } from '../services/ai';
 import { BackupService } from '../services/backup';
 import { FileService } from '../services/file';
 import { ActionType, ActionContext, ActionResult, WorkbenchSettings, BUILTIN_PROMPTS, CustomPrompt, resolveBuiltinPrompt } from '../types';
+import { getAgent, agentModelProfile } from '../services/agents';
+import { modelConnection } from '../services/model-profiles';
 import { MAX_SELECTION_OFFSET } from '../constants';
 
 export interface ExecuteOptions {
@@ -51,8 +53,15 @@ export class ActionHandler {
                 ? context.selectedText
                 : (context.selectedText || context.noteContent);
 
-            // Call AI
-            const response = await this.aiService.chat(prompt, content);
+            // Call AI（绑定智能体时切换其模型与人设）
+            const agent = context.agentId ? getAgent(this.settings.agents, context.agentId) : undefined;
+            if (agent) {
+                const profile = agentModelProfile(agent, this.settings.profiles);
+                this.aiService.updateSettings({ ...modelConnection(profile, 'chat'), temperature: agent.temperature });
+            }
+            const response = await this.aiService.chat(prompt, content, agent
+                ? { system: agent.systemPrompt, temperature: agent.temperature }
+                : undefined);
 
             if (!response.success || !response.content) {
                 return {

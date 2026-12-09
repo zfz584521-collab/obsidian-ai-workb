@@ -192,5 +192,4 @@ obsidian-ai-workb/
 
 ---
 
-Packaged as ai-workbench-v0.3.0.zip (136050 bytes).
-
+Packaged as ai-workbench-v0.4.0.zip (145342 bytes).

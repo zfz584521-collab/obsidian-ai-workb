@@ -11,6 +11,13 @@ import { ApiSettings, AIResponse, CustomPrompt, BackupSettings, OutputSettings }
 /**
  * AI Service Interface
  */
+export interface IAgentRequestOptions {
+    /** 覆盖默认人设提示词；留空回退到内置默认提示词。 */
+    system?: string;
+    /** 覆盖采样温度；不传使用服务默认值。 */
+    temperature?: number;
+}
+
 export interface IAIService {
     /**
      * Update service settings
@@ -20,13 +27,14 @@ export interface IAIService {
     /**
      * Send chat request to AI API
      */
-    chat(prompt: string, content: string): Promise<AIResponse>;
+    chat(prompt: string, content: string, options?: IAgentRequestOptions): Promise<AIResponse>;
 
     /**
      * Stream chat request; onChunk receives incremental text deltas
      */
     chatStream(
-        prompt: string, content: string, onChunk: (delta: string) => void, signal?: AbortSignal
+        prompt: string, content: string, onChunk: (delta: string) => void,
+        signal?: AbortSignal, options?: IAgentRequestOptions
     ): Promise<AIResponse>;
 }
 

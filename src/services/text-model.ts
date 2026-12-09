@@ -28,9 +28,10 @@ export function requestText(
         } else {
             const supportsLegacyParams = !/^(gpt-5|o[1-9])/.test(model);
             const usesFixedSampling = /^(kimi-|moonshot-)/.test(model) || /\/kimi-/i.test(model);
+            const samplingTemperature = typeof settings.temperature === 'number' ? settings.temperature : DEFAULT_TEMPERATURE;
             data = await http.json(apiRoute(endpoint, '/chat/completions'), requestHeaders(settings), {
                 model, messages,
-                ...(supportsLegacyParams ? { max_tokens: maxTokens, ...(!usesFixedSampling ? { temperature: DEFAULT_TEMPERATURE } : {}) }
+                ...(supportsLegacyParams ? { max_tokens: maxTokens, ...(!usesFixedSampling ? { temperature: samplingTemperature } : {}) }
                     : { max_completion_tokens: maxTokens }),
                 ...(model.startsWith('deepseek-') && !['deepseek-chat', 'deepseek-reasoner'].includes(model)
                     ? { thinking: { type: 'disabled' } } : {})
@@ -127,9 +128,10 @@ export function requestTextStream(
         } else {
             const supportsLegacyParams = !/^(gpt-5|o[1-9])/.test(model);
             const usesFixedSampling = /^(kimi-|moonshot-)/.test(model) || /\/kimi-/i.test(model);
+            const samplingTemperature = typeof settings.temperature === 'number' ? settings.temperature : DEFAULT_TEMPERATURE;
             await http.stream(apiRoute(endpoint, '/chat/completions'), requestHeaders(settings), {
                 model, messages, stream: true,
-                ...(supportsLegacyParams ? { max_tokens: maxTokens, ...(!usesFixedSampling ? { temperature: DEFAULT_TEMPERATURE } : {}) }
+                ...(supportsLegacyParams ? { max_tokens: maxTokens, ...(!usesFixedSampling ? { temperature: samplingTemperature } : {}) }
                     : { max_completion_tokens: maxTokens }),
                 ...(model.startsWith('deepseek-') && !['deepseek-chat', 'deepseek-reasoner'].includes(model)
                     ? { thinking: { type: 'disabled' } } : {})

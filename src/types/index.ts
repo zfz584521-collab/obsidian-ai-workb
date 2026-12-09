@@ -18,6 +18,7 @@ import { DEFAULT_PUBLISHING_SETTINGS } from '../publishing/defaults';
 import { PublishingSettings } from '../publishing/types';
 import { DEFAULT_XIAOHONGSHU_FORMATTING_RULES } from '../xiaohongshu/formatting';
 import type { ModelProfile, ModelKind, ModelProtocol } from '../services/model-profiles';
+import type { AgentProfile, AgentChainGroup } from '../services/agents';
 
 // ============ Settings ============
 
@@ -28,6 +29,7 @@ export interface ApiSettings {
     model: string;
     timeout: number;
     headers: Record<string, string>;
+    temperature?: number;
 }
 
 export interface OutputSettings {
@@ -53,6 +55,8 @@ export interface ChatMessage {
     text: string;
     timestamp: number;
     error?: boolean;
+    /** 产出该条回复的智能体名称，用于在气泡上标注。 */
+    agent?: string;
 }
 
 export interface ChatSession {
@@ -227,6 +231,14 @@ export interface WorkbenchSettings {
     hiddenBuiltinActions: string[];
     /** 内置动作覆写：动作类型 → 自定义名称/提示词/输出方式，未覆写时用内置默认 */
     builtinActionOverrides: Record<string, BuiltinActionOverride>;
+    /** 智能体档案列表；会话历史在所有智能体间共享。 */
+    agents: AgentProfile[];
+    /** 当前对话选中的智能体 ID。 */
+    activeAgent: string;
+    /** 自定义编排组：每组是一组有序的智能体引用，可按场景拆分。 */
+    chainGroups: AgentChainGroup[];
+    /** 当前对话选中的编排组 ID；为空表示单智能体模式。 */
+    activeChainGroup: string;
 }
 
 /** 单个内置动作的用户覆写项 */
@@ -265,6 +277,8 @@ export interface ActionContext {
     selectionFrom?: EditorPosition;
     selectionTo?: EditorPosition;
     customPromptId?: string;
+    /** 绑定的智能体 ID；为空时走默认模型与默认提示词。 */
+    agentId?: string;
     isSelection: boolean;
     variables?: Record<string, string>;
 }
@@ -381,7 +395,11 @@ export const DEFAULT_SETTINGS: WorkbenchSettings = {
     categoryOrder: [],
     builtInOrder: [],
     hiddenBuiltinActions: [],
-    builtinActionOverrides: {}
+    builtinActionOverrides: {},
+    agents: [],
+    activeAgent: '',
+    chainGroups: [],
+    activeChainGroup: ''
 };
 
 // ============ Built-in Prompts ============

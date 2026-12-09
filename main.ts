@@ -17,14 +17,28 @@ import {
     requestUrl,
     MarkdownRenderer
 } from 'obsidian';
-import { WorkbenchSettings, DEFAULT_SETTINGS, ActionType, HistoryEntry, CustomPrompt, BUILTIN_PROMPTS, BuiltinActionOverride, migrateChatSettings, createChatSession, ChatSession } from './src/types';
+import { WorkbenchSettings, DEFAULT_SETTINGS, ActionType, HistoryEntry, CustomPrompt, BUILTIN_PROMPTS, BuiltinActionOverride, migrateChatSettings, createChatSession, ChatSession, ApiSettings } from './src/types';
 import { AIService } from './src/services/ai';
 import {
     migrateModelSettings,
     syncActiveProfileToLegacy,
     activeModel,
+    modelConnection,
     type ModelProfile
 } from './src/services/model-profiles';
+import {
+    migrateAgentSettings,
+    migrateChainGroups,
+    resolveAgent,
+    resolveGroup,
+    agentModelProfile,
+    buildAgentChain,
+    getGroup,
+    groupNodes,
+    type AgentProfile,
+    type AgentChainGroup,
+    type AgentContextScope
+} from './src/services/agents';
 import { BackupService } from './src/services/backup';
 import { BackupManager } from './src/services/backup-manager';
 import { FileService } from './src/services/file';
@@ -41,7 +55,7 @@ import { HelpService } from './src/services/help';
 import { getCategorizedPresets, PRESET_CATEGORIES, PresetCategory } from './src/services/presets';
 import { ActionHandler } from './src/actions';
 import { WorkbenchSettingTab, CustomPromptModal } from './src/settings';
-import { MAX_HISTORY_ENTRIES } from './src/constants';
+import { MAX_HISTORY_ENTRIES, DEFAULT_SYSTEM_PROMPT } from './src/constants';
 import { WeChatImageWorkflow } from './src/wechat-images/workflow';
 import { ImageTaskPreviewService } from './src/wechat-images/task-preview';
 import { createImageProvider, createVideoProvider } from './src/services/media-models';
@@ -365,7 +379,11 @@ export default class AIWorkbenchPlugin extends Plugin {
             builtInOrder: Array.isArray(saved?.builtInOrder) ? saved.builtInOrder : [],
             hiddenBuiltinActions: Array.isArray(saved?.hiddenBuiltinActions) ? saved.hiddenBuiltinActions : [],
             builtinActionOverrides: saved?.builtinActionOverrides && typeof saved.builtinActionOverrides === 'object'
-                ? saved.builtinActionOverrides : {}
+                ? saved.builtinActionOverrides : {},
+            agents: [],
+            activeAgent: typeof saved?.activeAgent === 'string' ? saved.activeAgent : '',
+            chainGroups: [],
+            activeChainGroup: typeof saved?.activeChainGroup === 'string' ? saved.activeChainGroup : ''
         };
         this.settings.customPrompts.deletedDefaultPromptIds = saved?.customPrompts?.deletedDefaultPromptIds || [];
         this.settings.customPrompts.prompts = withDefaultSidebarPrompts(
@@ -375,6 +393,8 @@ export default class AIWorkbenchPlugin extends Plugin {
 
         migrateModelSettings(this.settings, Array.isArray(saved?.profiles));
         syncActiveProfileToLegacy(this.settings);
+        migrateAgentSettings(this.settings, saved);
+        migrateChainGroups(this.settings, saved);
     }
 
     async saveSettings() {
@@ -457,6 +477,73 @@ export default class AIWorkbenchPlugin extends Plugin {
         return this.publishingService;
     }
 
+    getAgents(): AgentProfile[] {
+        return this.settings.agents;
+    }
+
+    getActiveAgent(): AgentProfile | undefined {
+        return resolveAgent(this.settings.agents, this.settings.activeAgent);
+    }
+
+    selectAgent(id: string): void {
+        this.settings.activeAgent = id;
+    }
+
+    getChainGroups(): AgentChainGroup[] {
+        return this.settings.chainGroups;
+    }
+
+    getActiveGroup(): AgentChainGroup | undefined {
+        return resolveGroup(this.settings.chainGroups, this.settings.activeChainGroup);
+    }
+
+    selectChainGroup(id: string): void {
+        this.settings.activeChainGroup = id;
+    }
+
+    /** 智能体请求设置：绑定档案优先，未绑定时跟随当前默认 chat 档案。 */
+    agentRequestSettings(agent: AgentProfile): ApiSettings {
+        const profile = agentModelProfile(agent, this.settings.profiles) ?? activeModel(this.settings, 'chat');
+        return { ...modelConnection(profile, 'chat'), temperature: agent.temperature };
+    }
+
+    /**
+     * 按编排链顺序流转：首节点吃初始输入，其后每个节点以上一节点产出为输入。
+     * 指定编排组时按组内节点顺序；未指定则回退到全部启用智能体。停用节点已过滤；任一节点失败即中止后续流转。
+     */
+    async runAgentChain(
+        initial: string,
+        onNode: (node: AgentProfile, output: string, index: number, total: number) => void,
+        groupId?: string
+    ): Promise<{ node: AgentProfile; output: string; error?: string }[]> {
+        const group = groupId ? getGroup(this.settings.chainGroups, groupId) : this.getActiveGroup();
+        const chain = group ? groupNodes(group, this.settings.agents) : buildAgentChain(this.settings.agents);
+        const results: { node: AgentProfile; output: string; error?: string }[] = [];
+        let input = initial;
+        try {
+            for (let i = 0; i < chain.length; i++) {
+                const node = chain[i];
+                this.aiService.updateSettings(this.agentRequestSettings(node));
+                const response = await this.aiService.chat(node.systemPrompt || DEFAULT_SYSTEM_PROMPT, input, {
+                    system: node.systemPrompt,
+                    temperature: node.temperature
+                });
+                if (!response.success || !response.content) {
+                    const error = response.error || 'AI 处理失败';
+                    results.push({ node, output: '', error });
+                    onNode(node, '', i, chain.length);
+                    break;
+                }
+                results.push({ node, output: response.content });
+                onNode(node, response.content, i, chain.length);
+                input = response.content;
+            }
+        } finally {
+            this.aiService.updateSettings(this.settings.api);
+        }
+        return results;
+    }
+
     /**
      * 供侧栏 AI 对话面板调用：走当前文本模型（兼容端点）对话。
      */
@@ -465,8 +552,11 @@ export default class AIWorkbenchPlugin extends Plugin {
     }
 
     /** 供侧栏 AI 对话面板调用：流式走当前文本模型对话。 */
-    async chatStream(prompt: string, context: string, onChunk: (delta: string) => void, signal?: AbortSignal) {
-        return this.aiService.chatStream(prompt, context, onChunk, signal);
+    async chatStream(
+        prompt: string, context: string, onChunk: (delta: string) => void,
+        signal?: AbortSignal, options?: { system?: string; temperature?: number }
+    ) {
+        return this.aiService.chatStream(prompt, context, onChunk, signal, options);
     }
 
     /** 仅持久化聊天面板状态（后端选择 / 偏好 / 历史），不触发侧栏重建 */
@@ -627,7 +717,7 @@ export default class AIWorkbenchPlugin extends Plugin {
         this.openWorkbenchSettings('publishing');
     }
 
-    openWorkbenchSettings(section: 'models' | 'publishing'): void {
+    openWorkbenchSettings(section: 'models' | 'agents' | 'publishing'): void {
         this.settingsTab.selectSection(section);
         const setting = (this.app as any).setting;
         setting?.open();
@@ -1909,10 +1999,11 @@ class WorkbenchView extends ItemView {
         let streamController: AbortController | null = null;
         let streaming = false;
 
-        const createBotBubble = () => {
+        const createBotBubble = (label?: string) => {
             const msg = log.createDiv({ cls: 'ai-workbench-chat-msg is-bot' });
             msg.createDiv({ cls: 'avatar', text: 'AI' });
             const body = msg.createDiv({ cls: 'msg-body' });
+            if (label?.trim()) body.createDiv({ cls: 'msg-name', text: label.trim() });
             const bubble = body.createDiv({ cls: 'bubble' });
             log.scrollTop = log.scrollHeight;
             return { msg, body, bubble };
@@ -1932,7 +2023,7 @@ class WorkbenchView extends ItemView {
             }
         };
 
-        const appendMsg = (role: 'user' | 'bot', text: string, opts?: { error?: boolean }) => {
+        const appendMsg = (role: 'user' | 'bot', text: string, opts?: { error?: boolean }, agent?: string) => {
             if (role === 'user') {
                 const msg = log.createDiv({ cls: 'ai-workbench-chat-msg is-user' });
                 msg.createDiv({ cls: 'avatar', text: ui('我', 'Me') });
@@ -1941,16 +2032,16 @@ class WorkbenchView extends ItemView {
                 log.scrollTop = log.scrollHeight;
                 return msg;
             }
-            const { body, bubble } = createBotBubble();
+            const { body, bubble } = createBotBubble(agent);
             if (opts?.error) bubble.classList.add('is-error');
             renderBubble(bubble, text);
             attachBotActions(body, text, opts);
             return body.closest('.ai-workbench-chat-msg') as HTMLElement;
         };
 
-        const recordMessage = (role: 'user' | 'bot', text: string, error = false) => {
+        const recordMessage = (role: 'user' | 'bot', text: string, error = false, agent?: string) => {
             const sess = getSession();
-            sess.messages.push({ role, text, timestamp: Date.now(), error });
+            sess.messages.push({ role, text, timestamp: Date.now(), error, agent });
             if (sess.messages.length > 100) sess.messages = sess.messages.slice(-100);
             sess.updatedAt = Date.now();
             if (!sess.title && role === 'user') sess.title = text.slice(0, 12);
@@ -1963,7 +2054,7 @@ class WorkbenchView extends ItemView {
             if (!sess || sess.messages.length === 0) {
                 appendMsg('bot', ui('你好，已接入所选后端，可以直接提问。', 'Hi. Connect to the selected backend and ask a question.'));
             } else {
-                for (const m of sess.messages) appendMsg(m.role, m.text, { error: !!m.error });
+                for (const m of sess.messages) appendMsg(m.role, m.text, { error: !!m.error }, m.agent);
             }
         };
         renderLog();
@@ -2004,29 +2095,49 @@ class WorkbenchView extends ItemView {
             void this.plugin.persistChatSettings();
             renderLog();
         };
-        const inputZone = panel.createDiv({ cls: 'ai-workbench-chat-input-zone' });
-
-        const quickRow = inputZone.createDiv({ cls: 'ai-workbench-chat-quick' });
-        const quickPool = [
-            ui('润色这段文字', 'Polish this text'),
-            ui('改成小红书风格', 'Rewrite for Xiaohongshu'),
-            ui('生成几个标题', 'Generate several titles'),
-            ui('总结要点', 'Summarize the key points'),
-            ui('提炼待办事项', 'Extract action items'),
-            ui('检查逻辑漏洞', 'Check logic gaps'),
-            ui('扩写成完整段落', 'Expand into a paragraph'),
-            ui('改成汇报口径', 'Rewrite for a report'),
-            ui('生成摘要提纲', 'Generate an outline'),
-            ui('改成口语化表达', 'Make it conversational')
-        ];
-        const renderQuick = () => {
-            quickRow.empty();
-            [...quickPool].sort(() => Math.random() - 0.5).slice(0, 3).forEach(q => {
-                const chip = quickRow.createEl('button', { cls: 'quick-ask', text: q });
-                chip.onclick = () => { input.value = q + '：'; input.focus(); autoGrow(); };
-            });
+        const chainBtn = optionsRow.createEl('button', { cls: 'ghost-btn', text: ui('串联编排', 'Run chain') });
+        let chaining = false;
+        chainBtn.onclick = async () => {
+            if (chaining || streaming) return;
+            const group = this.plugin.getActiveGroup();
+            const chain = group ? groupNodes(group, this.plugin.settings.agents) : buildAgentChain(this.plugin.settings.agents);
+            if (chain.length === 0) {
+                new Notice(ui('编排组暂无启用节点', 'The chain group has no enabled node'));
+                return;
+            }
+            const sess = getSession();
+            const lastUser = [...(sess?.messages ?? [])].reverse().find(m => m.role === 'user')?.text ?? '';
+            const initial = input.value.trim() || lastPrompt || lastUser;
+            if (!initial) {
+                new Notice(ui('请先输入要流转的内容', 'Type the initial content to run the chain'));
+                return;
+            }
+            chaining = true;
+            chainBtn.disabled = true;
+            appendMsg('user', initial);
+            recordMessage('user', initial);
+            input.value = '';
+            try {
+                await this.plugin.runAgentChain(initial, (node, output) => {
+                    const { body, bubble } = createBotBubble(node.name);
+                    if (output) {
+                        renderBubble(bubble, output);
+                        attachBotActions(body, output);
+                        recordMessage('bot', output, false, node.name);
+                    } else {
+                        bubble.addClass('is-error');
+                        const failed = ui('节点执行失败', 'Node failed');
+                        bubble.textContent = failed;
+                        attachBotActions(body, failed, { error: true });
+                        recordMessage('bot', failed, true, node.name);
+                    }
+                }, group?.id);
+            } finally {
+                chaining = false;
+                chainBtn.disabled = false;
+            }
         };
-        renderQuick();
+        const inputZone = panel.createDiv({ cls: 'ai-workbench-chat-input-zone' });
 
         const input = inputZone.createEl('textarea', {
             cls: 'ai-workbench-chat-input',
@@ -2080,10 +2191,80 @@ class WorkbenchView extends ItemView {
         const modelFoot = modelPop.createDiv({ cls: 'pop-foot' });
         const manageModelBtn = modelFoot.createEl('button', { text: ui('管理模型档案', 'Manage models') });
         manageModelBtn.onclick = () => this.plugin.openWorkbenchSettings('models');
+
+        // 智能体弹层：共享会话，仅切换绑定模型与人设提示词
+        const agentPop = inputZone.createDiv({ cls: 'ai-workbench-chat-pop' });
+        const agentListEl = agentPop.createDiv();
+        const selectAgent = (id: string) => {
+            this.plugin.selectAgent(id);
+            void this.plugin.persistChatSettings();
+            renderAgentMenu();
+            refreshBarLabels();
+        };
+        const renderAgentMenu = () => {
+            agentListEl.empty();
+            const agents = this.plugin.settings.agents;
+            if (agents.length === 0) {
+                const empty = agentListEl.createDiv({ cls: 'pop-item' });
+                empty.createSpan({ cls: 'pi-sub', text: ui('暂无智能体，请在设置中新建。', 'No agent; add one in settings.') });
+                return;
+            }
+            for (const a of agents) {
+                const item = agentListEl.createEl('div', { cls: 'pop-item' });
+                if (!a.enabled) item.addClass('is-disabled');
+                if (a.id === this.plugin.settings.activeAgent) item.addClass('active');
+                item.createSpan({ cls: 'pi-name', text: a.name });
+                const bound = agentModelProfile(a, this.plugin.settings.profiles);
+                item.createSpan({ cls: 'pi-sub', text: bound?.name?.trim() || bound?.model || ui('跟随默认模型', 'Default model') });
+                if (a.enabled) item.onclick = () => selectAgent(a.id);
+            }
+        };
+        const agentFoot = agentPop.createDiv({ cls: 'pop-foot' });
+        const manageAgentBtn = agentFoot.createEl('button', { text: ui('管理智能体…', 'Manage agents') });
+        manageAgentBtn.onclick = () => this.plugin.openWorkbenchSettings('agents');
+
+        // 编排组弹层：选择按场景拆分的串联编排组
+        const groupPop = inputZone.createDiv({ cls: 'ai-workbench-chat-pop' });
+        const groupListEl = groupPop.createDiv();
+        const selectGroup = (id: string) => {
+            this.plugin.selectChainGroup(id);
+            void this.plugin.persistChatSettings();
+            renderGroupMenu();
+            refreshBarLabels();
+        };
+        const renderGroupMenu = () => {
+            groupListEl.empty();
+            const groups = this.plugin.settings.chainGroups;
+            if (groups.length === 0) {
+                const empty = groupListEl.createDiv({ cls: 'pop-item' });
+                empty.createSpan({ cls: 'pi-sub', text: ui('暂无编排组，请在设置中新建。', 'No chain group; add one in settings.') });
+                return;
+            }
+            for (const g of groups) {
+                const item = groupListEl.createEl('div', { cls: 'pop-item' });
+                if (!g.enabled) item.addClass('is-disabled');
+                if (g.id === this.plugin.settings.activeChainGroup) item.addClass('active');
+                item.createSpan({ cls: 'pi-name', text: g.name });
+                item.createSpan({ cls: 'pi-sub', text: ui('{n} 个节点', '{n} nodes').replace('{n}', String(g.agentIds.length)) });
+                if (g.enabled) item.onclick = () => selectGroup(g.id);
+            }
+        };
+        const groupFoot = groupPop.createDiv({ cls: 'pop-foot' });
+        const manageGroupBtn = groupFoot.createEl('button', { text: ui('管理编排组…', 'Manage groups') });
+        manageGroupBtn.onclick = () => this.plugin.openWorkbenchSettings('agents');
+
         renderSessionMenu();
         renderModelMenu();
+        renderAgentMenu();
+        renderGroupMenu();
 
         const inputBar = inputZone.createDiv({ cls: 'ai-workbench-chat-actions' });
+        const agentBtn = inputBar.createEl('button', { cls: 'bar-btn', attr: { title: ui('智能体', 'Agent') } });
+        setIcon(agentBtn, 'bot');
+        const agentBtnName = agentBtn.createSpan({ cls: 'name' });
+        const groupBtn = inputBar.createEl('button', { cls: 'bar-btn', attr: { title: ui('编排组', 'Chain group') } });
+        setIcon(groupBtn, 'layers');
+        const groupBtnName = groupBtn.createSpan({ cls: 'name' });
         const sessionBtn = inputBar.createEl('button', { cls: 'bar-btn', attr: { title: ui('会话', 'Conversation') } });
         setIcon(sessionBtn, 'messages-square');
         const sessionBtnName = sessionBtn.createSpan({ cls: 'name' });
@@ -2091,6 +2272,10 @@ class WorkbenchView extends ItemView {
         setIcon(modelBtn, 'cpu');
         const modelBtnName = modelBtn.createSpan({ cls: 'name' });
         const refreshBarLabels = () => {
+            const activeAgent = this.plugin.getActiveAgent();
+            agentBtnName.textContent = activeAgent ? activeAgent.name : ui('默认助手', 'Default');
+            const activeGroup = this.plugin.getActiveGroup();
+            groupBtnName.textContent = activeGroup ? activeGroup.name : ui('默认编排', 'Default group');
             sessionBtnName.textContent = sessionTitle(getSession());
             const active = activeModel(this.plugin.settings, 'chat');
             modelBtnName.textContent = active ? (active.model || active.name) : ui('未配置', 'None');
@@ -2098,7 +2283,9 @@ class WorkbenchView extends ItemView {
         };
         refreshBarLabels();
 
-        const closePops = () => { sessionPop.classList.remove('open'); modelPop.classList.remove('open'); };
+        const closePops = () => { sessionPop.classList.remove('open'); modelPop.classList.remove('open'); agentPop.classList.remove('open'); groupPop.classList.remove('open'); };
+        agentBtn.onclick = (e) => { e.stopPropagation(); closePops(); agentPop.classList.toggle('open'); };
+        groupBtn.onclick = (e) => { e.stopPropagation(); closePops(); groupPop.classList.toggle('open'); };
         sessionBtn.onclick = (e) => { e.stopPropagation(); closePops(); sessionPop.classList.toggle('open'); };
         modelBtn.onclick = (e) => { e.stopPropagation(); closePops(); modelPop.classList.toggle('open'); };
         this.registerDomEvent(document, 'click', (e: MouseEvent) => {
@@ -2107,12 +2294,14 @@ class WorkbenchView extends ItemView {
 
         const sendBtn = inputBar.createEl('button', { cls: 'mod-cta ai-workbench-chat-send', text: ui('发送', 'Send') });
 
-        const readContext = async (): Promise<string> => {
+        const readContext = async (scope: AgentContextScope): Promise<string> => {
             let context = '';
             const selection = (this.plugin as unknown as { getSelectedText?: () => string | undefined }).getSelectedText?.();
-            if (selCheck.checked && selection) context += selection;
+            const attachSelection = scope === 'selection' || scope === 'note+selection';
+            const attachNote = scope === 'note' || scope === 'note+selection';
+            if (attachSelection && selCheck.checked && selection) context += selection;
             const file = this.app.workspace.getActiveFile();
-            if (noteCheck.checked && file) {
+            if (attachNote && noteCheck.checked && file) {
                 const content = await this.app.vault.read(file);
                 context = context ? context + '\n\n---\n\n' + content : content;
             }
@@ -2130,22 +2319,31 @@ class WorkbenchView extends ItemView {
             lastPrompt = prompt;
             lastContext = context;
             setStreamingUI(true);
-            const created = createBotBubble();
+            const activeAgent = this.plugin.getActiveAgent();
+            const created = createBotBubble(activeAgent?.name);
             const cursor = created.body.createSpan({ cls: 'stream-cursor' });
             let replyText = '';
             let error = false;
             let aborted = false;
             streamController = new AbortController();
+            const ai = (this.plugin as unknown as { aiService: AIService }).aiService;
+            let agentApplied = false;
             try {
                 if (chat.backend === 'claudian') {
                     await this.plugin.sendSelectionToClaudian(context || prompt, prompt);
                     replyText = ui('已发送到 Claudian，请在其面板查看结果。', 'Sent to Claudian; check its panel for the result.');
                 } else {
+                    if (activeAgent) {
+                        ai.updateSettings(this.plugin.agentRequestSettings(activeAgent));
+                        agentApplied = true;
+                    }
                     const response = await this.plugin.chatStream(prompt, context, delta => {
                         replyText += delta;
                         created.bubble.textContent = replyText;
                         log.scrollTop = log.scrollHeight;
-                    }, streamController.signal);
+                    }, streamController.signal, activeAgent
+                        ? { system: activeAgent.systemPrompt, temperature: activeAgent.temperature }
+                        : undefined);
                     if (response.aborted) aborted = true;
                     else if (response.success && response.content) replyText = response.content;
                     else {
@@ -2158,6 +2356,7 @@ class WorkbenchView extends ItemView {
                 if (streamController.signal.aborted) aborted = true;
                 else { error = true; replyText = ui('出错了：', 'Error: ') + (err instanceof Error ? err.message : String(err)); }
             } finally {
+                if (agentApplied) ai.updateSettings(this.plugin.settings.api);
                 streamController = null;
                 cursor.remove();
                 setStreamingUI(false);
@@ -2168,7 +2367,7 @@ class WorkbenchView extends ItemView {
                     if (aborted) created.bubble.classList.add('is-stopped');
                     renderBubble(created.bubble, replyText);
                     attachBotActions(created.body, replyText, { error, aborted });
-                    recordMessage('bot', replyText, error);
+                    recordMessage('bot', replyText, error, activeAgent?.name);
                 }
             }
         };
@@ -2184,7 +2383,8 @@ class WorkbenchView extends ItemView {
             appendMsg('user', prompt);
             recordMessage('user', prompt);
             input.value = '';
-            const context = await readContext();
+            const activeAgent = this.plugin.getActiveAgent();
+            const context = await readContext(activeAgent?.contextScope ?? 'note+selection');
             await submit(prompt, context);
         };
 
